@@ -9,16 +9,12 @@ pub const InlineParser = struct {
     allocator: std.mem.Allocator,
     arena_allocator: std.mem.Allocator,
     refmap: *const std.StringHashMap(RefDef),
-    inside_link: bool, // Track if we're parsing inside a link (no nested links allowed)
-    inside_image: bool, // Track if we're parsing inside an image alt text
 
     pub fn init(allocator: std.mem.Allocator, arena_allocator: std.mem.Allocator, refmap: *const std.StringHashMap(RefDef)) InlineParser {
         return InlineParser{
             .allocator = allocator,
             .arena_allocator = arena_allocator,
             .refmap = refmap,
-            .inside_link = false,
-            .inside_image = false,
         };
     }
 
@@ -66,38 +62,72 @@ pub const InlineParser = struct {
             c.unlink();
         }
 
-        // Parse the text content as inlines
-        const text = text_buffer.items;
+        // Parse the text content as inlines. Nodes keep slices of the text,
+        // so it needs to live as long as the tree.
+        const text = try self.arena_allocator.dupe(u8, text_buffer.items);
         try self.parseInlines(block_node, text);
     }
 
-    // Helper struct to track delimiter runs on the stack
+    // A run of `*` or `_` on the emphasis delimiter stack
     const Delimiter = struct {
         char: u8, // '*' or '_'
-        num: usize, // number of delimiters remaining
-        orig_num: usize, // original number of delimiters
-        node: *Node, // the text node containing the delimiters
+        num: usize, // number of delimiters remaining (== node.literal.len)
+        orig_num: usize, // original length of the run
+        node: *Node, // text node holding the run
+        pos: usize, // position of the run in the text
         can_open: bool,
         can_close: bool,
         prev: ?*Delimiter,
         next: ?*Delimiter,
-
-        fn canMatch(self: *const Delimiter, closer: *const Delimiter) bool {
-            // Must be same character
-            if (self.char != closer.char) return false;
-
-            // Check rule 9: if both opener and closer can both open and close,
-            // sum of lengths must not be multiple of 3 unless both are multiples of 3
-            if (self.can_open and self.can_close and closer.can_open and closer.can_close) {
-                const sum = self.orig_num + closer.orig_num;
-                if (sum % 3 == 0 and (self.orig_num % 3 != 0 or closer.orig_num % 3 != 0)) {
-                    return false;
-                }
-            }
-
-            return true;
-        }
     };
+
+    // A `[` or `![` waiting for its `]`
+    const Bracket = struct {
+        node: *Node, // text node holding "[" or "!["
+        text_pos: usize, // index just past the '['
+        image: bool,
+        seq: usize, // push order; links formed later deactivate it
+        bracket_after: bool, // another bracket was opened after this one
+        prev_delim: ?*Delimiter, // top of the delimiter stack when pushed
+    };
+
+    // Remembers failed forward scans so they aren't repeated from every
+    // later start position, which would be quadratic on adversarial input.
+    // Valid because the parser only moves forward through the text.
+    const ScanMemo = struct {
+        // Some scan for closing backticks reached the end of the text
+        backticks_scanned: bool = false,
+        // Run length n -> start of the last run of n backticks seen by any scan
+        backtick_last: std.AutoHashMapUnmanaged(usize, usize) = .{},
+        // A scan for the end of a link title closed by `"`, `'` or `)` found none
+        no_title_end: [3]bool = .{ false, false, false },
+        // A scan for these raw HTML terminators found none
+        no_comment_end: bool = false, // -->
+        no_pi_end: bool = false, // ?>
+        no_decl_end: bool = false, // >
+        no_cdata_end: bool = false, // ]]>
+    };
+
+    // State of the inline parse of one paragraph or heading
+    const Subject = struct {
+        text: []const u8,
+        parent: *Node,
+        pos: usize = 0,
+        // Start of literal text not yet emitted as a text node
+        text_start: usize = 0,
+        delim_top: ?*Delimiter = null,
+        brackets: std.ArrayList(Bracket) = .{},
+        bracket_seq: usize = 0,
+        // Brackets with seq <= this are inactive (a link formed after them)
+        last_link_seq: usize = 0,
+        memo: ScanMemo = .{},
+    };
+
+    // Per spec, link labels are at most 999 characters
+    const max_link_label_len = 999;
+    // Limit on nested parentheses in a link destination (as cmark does)
+    const max_link_paren_depth = 32;
+
 
     // Check if a character is Unicode whitespace
     // Unicode whitespace: Zs category, tab, line feed, form feed, carriage return
@@ -351,861 +381,577 @@ pub const InlineParser = struct {
         return false;
     }
 
-    // Try to match emphasis with a closer
-    // Returns true if match found and updates text_start_ptr
-    fn tryMatchEmphasis(self: *InlineParser, parent: *Node, text: []const u8, open_pos: usize, text_start_ptr: *usize, open_len: usize, char: u8, use_delims: usize) !bool {
-        const after_open = open_pos + open_len;
-        var pos = after_open;
-
-        while (pos < text.len) {
-            if (text[pos] == char) {
-                // Count delimiter run
-                var run_len: usize = 0;
-                var k = pos;
-                while (k < text.len and text[k] == char) : (k += 1) {
-                    run_len += 1;
-                }
-
-                // Check if this can close
-                const can_close = self.canCloseEmphasis(text, pos, run_len, char);
-                if (!can_close or run_len < use_delims) {
-                    pos = k;
-                    continue;
-                }
-
-                // Check rule 9
-                const opener_can_close = self.canCloseEmphasis(text, open_pos, open_len, char);
-                const can_open_here = self.canOpenEmphasis(text, open_pos, open_len, char);
-                if (!can_open_here) {
-                    pos = k;
-                    continue;
-                }
-
-                if (opener_can_close and can_close) {
-                    const can_open_closer = self.canOpenEmphasis(text, pos, run_len, char);
-                    if (can_open_closer) {
-                        const sum = open_len + run_len;
-                        if (sum % 3 == 0 and (open_len % 3 != 0 or run_len % 3 != 0)) {
-                            pos = k;
-                            continue;
-                        }
-                    }
-                }
-
-                // Found a match!
-                // Flush any pending text before the opener
-                if (open_pos > text_start_ptr.*) {
-                    try self.addTextNode(parent, text[text_start_ptr.*..open_pos]);
-                }
-
-                // Extract emphasized text
-                const emph_start = open_pos + use_delims;
-                const emph_end = pos;
-                const emph_text = text[emph_start..emph_end];
-
-                // Create emphasis or strong node
-                const emph_node = if (use_delims == 2)
-                    try Node.create(self.arena_allocator, .strong)
-                else
-                    try Node.create(self.arena_allocator, .emph);
-
-                // Parse emphasized text as inlines
-                try self.parseInlines(emph_node, emph_text);
-
-                parent.appendChild(emph_node);
-
-                // Update position and text_start
-                text_start_ptr.* = pos + use_delims;
-                return true;
-            }
-            pos += 1;
-        }
-
-        return false;
-    }
-
-    // Process emphasis delimiters using the CommonMark algorithm
-    // Implements the algorithm from the spec section 6.2
-    fn processEmphasisStack(self: *InlineParser, parent: *Node, stack_bottom: *Delimiter) !void {
-        _ = parent;
-
-        // Process all potential closers from left to right
-        var closer_opt: ?*Delimiter = stack_bottom.next;
-
-        while (closer_opt) |closer| {
-            const next_closer = closer.next;
-
-            // Skip if can't close or has no delimiters left
-            if (!closer.can_close or closer.num == 0 or (closer.char != '*' and closer.char != '_')) {
-                closer_opt = next_closer;
-                continue;
-            }
-
-            // Look for matching opener (search backwards from closer)
-            var opener_opt = closer.prev;
-            var opener: *Delimiter = undefined;
-            var opener_found = false;
-
-            while (opener_opt) |current_opener| {
-                // Skip if wrong character, can't open, or used up
-                if (current_opener.char != closer.char or !current_opener.can_open or current_opener.num == 0) {
-                    opener_opt = current_opener.prev;
-                    continue;
-                }
-
-                // Check if they can match (rule 9)
-                if (!current_opener.canMatch(closer)) {
-                    opener_opt = current_opener.prev;
-                    continue;
-                }
-
-                // Found a match!
-                opener = current_opener;
-                opener_found = true;
-                break;
-            }
-
-            if (!opener_found) {
-                closer_opt = next_closer;
-                continue;
-            }
-
-            // Match found! Determine number of delimiters to use
-            // Use 2 if both have >=2, otherwise use 1
-            const use_delims: usize = if (opener.num >= 2 and closer.num >= 2) 2 else 1;
-            const emph_type: NodeType = if (use_delims == 2) .strong else .emph;
-
-            // Create the emphasis node
-            const emph_node = try Node.create(self.arena_allocator, emph_type);
-
-            // Move nodes between opener and closer into the emphasis node
-            var tmp_opt = opener.node.next;
-            while (tmp_opt) |tmp| {
-                if (tmp == closer.node) break;
-                const next = tmp.next;
-                tmp.unlink();
-                emph_node.appendChild(tmp);
-                tmp_opt = next;
-            }
-
-            // Update delimiter text nodes
-            try self.removeDelimitersFromNode(opener.node, use_delims);
-            try self.removeDelimitersFromNode(closer.node, use_delims);
-
-            // Insert emphasis node after opener node
-            opener.node.insertAfter(emph_node);
-
-            // Update delimiter counts
-            opener.num -= use_delims;
-            closer.num -= use_delims;
-
-            // Remove delimiters with 0 count by making their nodes empty
-            if (opener.num == 0) {
-                opener.node.literal = "";
-                opener.can_open = false;
-            }
-            if (closer.num == 0) {
-                closer.node.literal = "";
-                closer.can_close = false;
-            }
-
-            // Remove any delimiters between opener and closer from the stack
-            // They are now inside the emphasis node and should not be processed again
-            var delim_to_remove_opt = opener.next;
-            while (delim_to_remove_opt) |delim_to_remove| {
-                if (delim_to_remove == closer) break;
-                const next_delim = delim_to_remove.next;
-                delim_to_remove.can_open = false;
-                delim_to_remove.can_close = false;
-                delim_to_remove_opt = next_delim;
-            }
-
-            // If closer still has delimiters, it might match with another opener
-            // So we DON'T advance closer_opt - we stay on the same closer and try again
-            if (closer.num > 0) {
-                closer_opt = closer;
-            } else {
-                closer_opt = next_closer;
-            }
-        }
-    }
-
-    fn removeDelimitersFromNode(self: *InlineParser, node: *Node, count: usize) !void {
-        _ = self;
-        if (node.literal) |lit| {
-            if (lit.len > count) {
-                node.literal = lit[count..];
-            } else {
-                node.literal = "";
-            }
-        }
-    }
-
+    // Parses `text` as inline content and appends the result to `parent`.
+    // Follows the reference algorithm from the CommonMark spec appendix: a
+    // single forward pass with a delimiter stack for emphasis and a bracket
+    // stack for links, so no part of the text is parsed more than once.
+    // `text` must outlive the resulting nodes (it should be arena-owned).
     fn parseInlines(self: *InlineParser, parent: *Node, text: []const u8) anyerror!void {
         if (text.len == 0) return;
 
-        // Allocate delimiter stack
-        var delimiters = try std.ArrayList(*Delimiter).initCapacity(self.allocator, 8);
-        defer {
-            for (delimiters.items) |delim| {
-                self.allocator.destroy(delim);
+        var s = Subject{ .text = text, .parent = parent };
+        defer s.brackets.deinit(self.allocator);
+        defer s.memo.backtick_last.deinit(self.allocator);
+
+        while (s.pos < text.len) {
+            switch (text[s.pos]) {
+                '`' => try self.handleBackticks(&s),
+                '\\' => try self.handleBackslash(&s),
+                '&' => try self.handleEntity(&s),
+                '<' => try self.handleAngle(&s),
+                '*', '_' => try self.handleDelimiters(&s),
+                '[' => try self.pushBracket(&s, false),
+                '!' => {
+                    if (s.pos + 1 < text.len and text[s.pos + 1] == '[') {
+                        try self.pushBracket(&s, true);
+                    } else {
+                        s.pos += 1;
+                    }
+                },
+                ']' => try self.handleCloseBracket(&s),
+                '\n' => try self.handleNewline(&s),
+                else => s.pos += 1,
             }
-            delimiters.deinit(self.allocator);
         }
 
-        var pos: usize = 0;
-        var text_start: usize = 0;
+        try self.flushText(&s, s.pos);
+        try self.processEmphasis(&s, null);
+    }
 
-        while (pos < text.len) {
-            const ch = text[pos];
+    // Emits pending literal text up to `end` as a text node
+    fn flushText(self: *InlineParser, s: *Subject, end: usize) !void {
+        if (end > s.text_start) {
+            try self.addTextNode(s.parent, s.text[s.text_start..end]);
+        }
+        s.text_start = end;
+    }
 
-            // Check for code span (HIGHEST PRECEDENCE)
-            if (ch == '`') {
-                // Count backticks
-                var backtick_count: usize = 0;
-                var i = pos;
-                while (i < text.len and text[i] == '`') {
-                    backtick_count += 1;
-                    i += 1;
-                }
+    // Emits pending text, then `node`, and resumes literal text at `resume_pos`
+    fn emitNode(self: *InlineParser, s: *Subject, node: *Node, start: usize, resume_pos: usize) !void {
+        try self.flushText(s, start);
+        s.parent.appendChild(node);
+        s.pos = resume_pos;
+        s.text_start = resume_pos;
+    }
 
-                // Look for closing backticks
-                var close_pos: ?usize = null;
-                var j = i;
-                while (j < text.len) {
-                    if (text[j] == '`') {
-                        var close_count: usize = 0;
-                        var k = j;
-                        while (k < text.len and text[k] == '`') {
-                            close_count += 1;
-                            k += 1;
-                        }
-                        if (close_count == backtick_count) {
-                            close_pos = j;
-                            break;
-                        }
-                        j = k;
-                    } else {
-                        j += 1;
+    fn handleBackticks(self: *InlineParser, s: *Subject) !void {
+        const text = s.text;
+        const start = s.pos;
+        var after_open = start;
+        while (after_open < text.len and text[after_open] == '`') after_open += 1;
+        const open_len = after_open - start;
+
+        const close_start = try self.scanClosingBackticks(s, after_open, open_len) orelse {
+            // No closer: the backticks are literal text
+            s.pos = after_open;
+            return;
+        };
+
+        // Convert line endings to spaces (but don't collapse multiple spaces)
+        const processed = try self.convertLineEndingsToSpaces(text[after_open..close_start]);
+        defer self.allocator.free(processed);
+
+        // Strip one space from each end if both are present, unless the
+        // content consists entirely of spaces
+        var content: []const u8 = processed;
+        if (content.len >= 2 and content[0] == ' ' and content[content.len - 1] == ' ' and
+            std.mem.indexOfNone(u8, content, " ") != null)
+        {
+            content = content[1 .. content.len - 1];
+        }
+
+        const code_node = try Node.create(self.arena_allocator, .code);
+        code_node.literal = try self.arena_allocator.dupe(u8, content);
+        try self.emitNode(s, code_node, start, close_start + open_len);
+    }
+
+    // Finds the start of the next run of exactly `open_len` backticks at or
+    // after `from`, or null.
+    fn scanClosingBackticks(self: *InlineParser, s: *Subject, from: usize, open_len: usize) !?usize {
+        const memo = &s.memo;
+        if (memo.backticks_scanned) {
+            const last = memo.backtick_last.get(open_len) orelse return null;
+            if (last < from) return null;
+        }
+
+        const text = s.text;
+        var j = from;
+        while (std.mem.indexOfScalarPos(u8, text, j, '`')) |run_start| {
+            var run_end = run_start;
+            while (run_end < text.len and text[run_end] == '`') run_end += 1;
+            const run_len = run_end - run_start;
+            const entry = try memo.backtick_last.getOrPut(self.allocator, run_len);
+            if (!entry.found_existing or entry.value_ptr.* < run_start) entry.value_ptr.* = run_start;
+            if (run_len == open_len) return run_start;
+            j = run_end;
+        }
+        memo.backticks_scanned = true;
+        return null;
+    }
+
+    fn handleBackslash(self: *InlineParser, s: *Subject) !void {
+        const text = s.text;
+        const start = s.pos;
+        if (start + 1 < text.len) {
+            const next_ch = text[start + 1];
+            if (next_ch == '\n') {
+                // Backslash at end of line: hard line break
+                const br = try Node.create(self.arena_allocator, .linebreak);
+                try self.emitNode(s, br, start, skipLeadingSpaces(text, start + 2));
+                return;
+            }
+            if (isAsciiPunctuation(next_ch)) {
+                // Escaped character becomes literal text
+                try self.flushText(s, start);
+                try self.addTextNode(s.parent, text[start + 1 .. start + 2]);
+                s.pos = start + 2;
+                s.text_start = s.pos;
+                return;
+            }
+        }
+        s.pos += 1;
+    }
+
+    fn handleEntity(self: *InlineParser, s: *Subject) !void {
+        if (entities.decodeEntity(s.text, s.pos)) |result| {
+            const start = s.pos;
+            try self.flushText(s, start);
+            // result.str may point at a shared static buffer, so copy it
+            try self.addTextNode(s.parent, try self.arena_allocator.dupe(u8, result.str));
+            s.pos = start + result.len;
+            s.text_start = s.pos;
+        } else {
+            s.pos += 1;
+        }
+    }
+
+    fn handleAngle(self: *InlineParser, s: *Subject) !void {
+        const start = s.pos;
+        if (try self.parseAutolink(s.text, start)) |result| {
+            const link_node = try Node.create(self.arena_allocator, .link);
+            link_node.link_url = result.url;
+            link_node.link_title = null;
+
+            // For email autolinks, display just the email (without "mailto:")
+            const text_node = try Node.create(self.arena_allocator, .text);
+            text_node.literal = if (std.mem.startsWith(u8, result.url, "mailto:")) result.url[7..] else result.url;
+            link_node.appendChild(text_node);
+
+            try self.emitNode(s, link_node, start, start + result.len);
+            return;
+        }
+
+        if (self.parseRawHtml(s.text, start, &s.memo)) |html_len| {
+            const html_node = try Node.create(self.arena_allocator, .html_inline);
+            html_node.literal = s.text[start .. start + html_len];
+            try self.emitNode(s, html_node, start, start + html_len);
+            return;
+        }
+
+        s.pos += 1;
+    }
+
+    fn handleDelimiters(self: *InlineParser, s: *Subject) !void {
+        const text = s.text;
+        const start = s.pos;
+        const ch = text[start];
+        var end = start;
+        while (end < text.len and text[end] == ch) end += 1;
+        const run_len = end - start;
+
+        const delim_node = try Node.create(self.arena_allocator, .text);
+        delim_node.literal = text[start..end];
+        try self.emitNode(s, delim_node, start, end);
+
+        const can_open = self.canOpenEmphasis(text, start, run_len, ch);
+        const can_close = self.canCloseEmphasis(text, start, run_len, ch);
+        if (can_open or can_close) {
+            const delim = try self.arena_allocator.create(Delimiter);
+            delim.* = .{
+                .char = ch,
+                .num = run_len,
+                .orig_num = run_len,
+                .node = delim_node,
+                .pos = start,
+                .can_open = can_open,
+                .can_close = can_close,
+                .prev = s.delim_top,
+                .next = null,
+            };
+            if (s.delim_top) |top| top.next = delim;
+            s.delim_top = delim;
+        }
+    }
+
+    fn pushBracket(self: *InlineParser, s: *Subject, image: bool) !void {
+        const start = s.pos;
+        const end = start + @as(usize, if (image) 2 else 1);
+        const node = try Node.create(self.arena_allocator, .text);
+        node.literal = s.text[start..end];
+        try self.emitNode(s, node, start, end);
+
+        if (s.brackets.items.len > 0) {
+            s.brackets.items[s.brackets.items.len - 1].bracket_after = true;
+        }
+        s.bracket_seq += 1;
+        try s.brackets.append(self.allocator, .{
+            .node = node,
+            .text_pos = end,
+            .image = image,
+            .seq = s.bracket_seq,
+            .bracket_after = false,
+            .prev_delim = s.delim_top,
+        });
+    }
+
+    fn handleCloseBracket(self: *InlineParser, s: *Subject) !void {
+        const text = s.text;
+        const close_pos = s.pos;
+        const after = close_pos + 1;
+
+        // Without a usable opener, `]` is literal text
+        if (s.brackets.items.len == 0) {
+            s.pos = after;
+            return;
+        }
+        const opener = s.brackets.items[s.brackets.items.len - 1];
+        if (!opener.image and opener.seq <= s.last_link_seq) {
+            // Links may not contain other links: an opener that precedes a
+            // completed link can no longer start one
+            _ = s.brackets.pop();
+            s.pos = after;
+            return;
+        }
+
+        var url: []const u8 = undefined;
+        var title: ?[]const u8 = null;
+        var end: usize = undefined;
+        var found = false;
+
+        if (parseLinkTail(text, after, &s.memo)) |tail| {
+            // Inline link: [text](destination "title")
+            const processed_url = try self.processEscapesAndEntities(tail.url);
+            defer self.allocator.free(processed_url);
+            url = try self.arena_allocator.dupe(u8, processed_url);
+            if (tail.title) |t| {
+                const processed_title = try self.processEscapesAndEntities(t);
+                defer self.allocator.free(processed_title);
+                title = try self.arena_allocator.dupe(u8, processed_title);
+            }
+            end = tail.end;
+            found = true;
+        } else {
+            // Reference link: [text][label], [text][] or [text]
+            var label: ?[]const u8 = null;
+            end = after;
+            if (scanLinkLabel(text, after)) |l| {
+                label = l.label;
+                end = l.end;
+            }
+            if ((label == null or label.?.len == 0) and !opener.bracket_after) {
+                // Collapsed or shortcut reference: the link text is the label
+                label = text[opener.text_pos..close_pos];
+                if (label.?.len == 0) label = null;
+            }
+            if (label) |lbl| {
+                if (lbl.len <= max_link_label_len) {
+                    const normalized = try self.normalizeRefLabel(lbl);
+                    defer self.allocator.free(normalized);
+                    if (self.refmap.get(normalized)) |ref_def| {
+                        url = ref_def.url;
+                        title = ref_def.title;
+                        found = true;
                     }
-                }
-
-                if (close_pos) |cp| {
-                    // Flush any pending text
-                    if (pos > text_start) {
-                        try self.addTextNode(parent, text[text_start..pos]);
-                    }
-
-                    // Create code span
-                    const code_content = text[i..cp];
-                    // Convert line endings to spaces (but don't collapse multiple spaces)
-                    const processed = try self.convertLineEndingsToSpaces(code_content);
-                    defer self.allocator.free(processed);
-
-                    // Trim one space from each end if both present AND content doesn't consist entirely of spaces
-                    var final_content = processed;
-                    if (final_content.len >= 2 and
-                        final_content[0] == ' ' and
-                        final_content[final_content.len - 1] == ' ') {
-                        // Check if it consists entirely of spaces
-                        var all_spaces = true;
-                        for (final_content) |c| {
-                            if (c != ' ') {
-                                all_spaces = false;
-                                break;
-                            }
-                        }
-                        // Only strip if it doesn't consist entirely of spaces
-                        if (!all_spaces) {
-                            final_content = final_content[1 .. final_content.len - 1];
-                        }
-                    }
-
-                    const code_node = try Node.create(self.arena_allocator, .code);
-                    code_node.literal = try self.arena_allocator.dupe(u8, final_content);
-                    parent.appendChild(code_node);
-
-                    pos = cp + backtick_count;
-                    text_start = pos;
-                    continue;
-                } else {
-                    // No matching code span found - treat the entire backtick run as literal text
-                    // Just skip to after all the backticks (they'll be included in pending text)
-                    pos = i;
-                    continue;
                 }
             }
+        }
 
-            // Check for autolink or raw HTML tag (BEFORE links)
-            if (ch == '<') {
-                // Try autolink first
-                if (try self.parseAutolink(text, pos)) |result| {
-                    // Flush any pending text
-                    if (pos > text_start) {
-                        try self.addTextNode(parent, text[text_start..pos]);
-                    }
+        if (!found) {
+            _ = s.brackets.pop();
+            s.pos = after;
+            return;
+        }
 
-                    // Create link node
-                    const link_node = try Node.create(self.arena_allocator, .link);
-                    link_node.link_url = result.url;
-                    link_node.link_title = null;
+        try self.flushText(s, close_pos);
 
-                    // Add URL as text content
-                    // For email autolinks, display just the email (without "mailto:")
-                    const text_node = try Node.create(self.arena_allocator, .text);
-                    if (std.mem.startsWith(u8, result.url, "mailto:")) {
-                        text_node.literal = result.url[7..]; // Skip "mailto:"
-                    } else {
-                        text_node.literal = result.url;
-                    }
-                    link_node.appendChild(text_node);
+        const link_node = try Node.create(self.arena_allocator, if (opener.image) .image else .link);
+        link_node.link_url = url;
+        link_node.link_title = title;
 
-                    parent.appendChild(link_node);
+        // Everything after the opener becomes the link text
+        var child = opener.node.next;
+        while (child) |c| {
+            const next = c.next;
+            c.unlink();
+            link_node.appendChild(c);
+            child = next;
+        }
+        s.parent.appendChild(link_node);
 
-                    pos += result.len;
-                    text_start = pos;
+        // Resolve emphasis inside the link text, then drop the opener
+        try self.processEmphasis(s, opener.prev_delim);
+        opener.node.unlink();
+        _ = s.brackets.pop();
+        if (!opener.image) {
+            s.last_link_seq = s.bracket_seq;
+        }
+
+        s.pos = end;
+        s.text_start = end;
+    }
+
+    fn handleNewline(self: *InlineParser, s: *Subject) !void {
+        const text = s.text;
+        const nl = s.pos;
+
+        // Trailing spaces before the newline are dropped; two or more make
+        // it a hard line break
+        var text_end = nl;
+        while (text_end > s.text_start and text[text_end - 1] == ' ') text_end -= 1;
+        const hard = nl - text_end >= 2;
+
+        try self.flushText(s, text_end);
+        const br = try Node.create(self.arena_allocator, if (hard) .linebreak else .softbreak);
+        try self.emitNode(s, br, text_end, skipLeadingSpaces(text, nl + 1));
+    }
+
+    fn skipLeadingSpaces(text: []const u8, from: usize) usize {
+        var i = from;
+        while (i < text.len and text[i] == ' ') i += 1;
+        return i;
+    }
+
+    // Parses an inline link's `(destination "title")` starting at `pos`.
+    fn parseLinkTail(text: []const u8, pos: usize, memo: *ScanMemo) ?struct { url: []const u8, title: ?[]const u8, end: usize } {
+        if (pos >= text.len or text[pos] != '(') return null;
+        var p = skipLinkWhitespace(text, pos + 1);
+
+        var url_start = p;
+        var url_end = p;
+        if (p < text.len and text[p] == '<') {
+            // <destination>: no line endings or unescaped `<`
+            url_start = p + 1;
+            p += 1;
+            while (true) {
+                if (p >= text.len or text[p] == '\n' or text[p] == '<') return null;
+                if (text[p] == '\\' and p + 1 < text.len) {
+                    p += 2;
                     continue;
                 }
-
-                // Try raw HTML tag
-                if (try self.parseRawHtml(text, pos)) |html_len| {
-                    // Flush any pending text
-                    if (pos > text_start) {
-                        try self.addTextNode(parent, text[text_start..pos]);
-                    }
-
-                    // Create HTML inline node
-                    const html_node = try Node.create(self.arena_allocator, .html_inline);
-                    html_node.literal = try self.arena_allocator.dupe(u8, text[pos..pos + html_len]);
-                    parent.appendChild(html_node);
-
-                    pos += html_len;
-                    text_start = pos;
-                    continue;
-                }
+                if (text[p] == '>') break;
+                p += 1;
             }
-
-            // Check for emphasis or strong delimiters
-            if (ch == '*' or ch == '_') {
-                // Count delimiter run
-                var run_len: usize = 0;
-                var k = pos;
-                while (k < text.len and text[k] == ch) : (k += 1) {
-                    run_len += 1;
+            url_end = p;
+            p += 1;
+        } else {
+            // Bare destination: balanced parentheses, no spaces or controls
+            var depth: usize = 0;
+            while (p < text.len) {
+                const c = text[p];
+                if (c == '\\' and p + 1 < text.len and scanner.isAsciiPunctuation(text[p + 1])) {
+                    p += 2;
+                    continue;
                 }
-
-                // Flush any pending text before delimiters
-                if (pos > text_start) {
-                    try self.addTextNode(parent, text[text_start..pos]);
+                if (c == '(') {
+                    depth += 1;
+                    if (depth > max_link_paren_depth) return null;
+                } else if (c == ')') {
+                    if (depth == 0) break;
+                    depth -= 1;
+                } else if (c == ' ' or c == '\t' or c == '\n' or scanner.isControl(c)) {
+                    break;
                 }
+                p += 1;
+            }
+            if (depth != 0) return null;
+            url_end = p;
+        }
 
-                // Add delimiters as a text node
-                const delim_text = text[pos..k];
-                const delim_node = try Node.create(self.arena_allocator, .text);
-                delim_node.literal = try self.arena_allocator.dupe(u8, delim_text);
-                parent.appendChild(delim_node);
+        const before_ws = p;
+        p = skipLinkWhitespace(text, p);
 
-                // Check if this delimiter can open or close emphasis
-                const can_open = self.canOpenEmphasis(text, pos, run_len, ch);
-                const can_close = self.canCloseEmphasis(text, pos, run_len, ch);
+        // Optional title, which must be separated from the destination by whitespace
+        var title: ?[]const u8 = null;
+        if (p > before_ws and p < text.len and (text[p] == '"' or text[p] == '\'' or text[p] == '(')) {
+            const closing: u8 = if (text[p] == '(') ')' else text[p];
+            // A failed scan for this closer means later ones fail too: a
+            // title starts just after its opening delimiter, never inside a
+            // run of backslashes, so escapes read the same from any start.
+            const memo_slot = &memo.no_title_end[switch (closing) {
+                '"' => 0,
+                '\'' => 1,
+                else => 2,
+            }];
+            if (memo_slot.*) return null;
+            const title_start = p + 1;
+            var q = title_start;
+            while (q < text.len and text[q] != closing) {
+                if (text[q] == '\\' and q + 1 < text.len) q += 1;
+                q += 1;
+            }
+            if (q >= text.len) {
+                memo_slot.* = true;
+                return null;
+            }
+            title = text[title_start..q];
+            p = skipLinkWhitespace(text, q + 1);
+        }
 
-                // Add to delimiter stack if it can open or close
-                if (can_open or can_close) {
-                    const delim = try self.allocator.create(Delimiter);
-                    delim.* = Delimiter{
-                        .char = ch,
-                        .num = run_len,
-                        .orig_num = run_len,
-                        .node = delim_node,
-                        .can_open = can_open,
-                        .can_close = can_close,
-                        .prev = if (delimiters.items.len > 0) delimiters.items[delimiters.items.len - 1] else null,
-                        .next = null,
-                    };
+        if (p >= text.len or text[p] != ')') return null;
+        return .{ .url = text[url_start..url_end], .title = title, .end = p + 1 };
+    }
 
-                    // Link previous delimiter
-                    if (delim.prev) |prev| {
-                        prev.next = delim;
-                    }
+    fn skipLinkWhitespace(text: []const u8, from: usize) usize {
+        var i = from;
+        while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\n')) i += 1;
+        return i;
+    }
 
-                    try delimiters.append(self.allocator, delim);
-                }
+    // Scans a link label `[...]` at `pos`. An empty label (`[]`) is returned
+    // as an empty slice.
+    fn scanLinkLabel(text: []const u8, pos: usize) ?struct { label: []const u8, end: usize } {
+        if (pos >= text.len or text[pos] != '[') return null;
+        var j = pos + 1;
+        while (j < text.len and j - pos <= max_link_label_len + 1) {
+            switch (text[j]) {
+                '\\' => j += if (j + 1 < text.len) 2 else 1,
+                '[' => return null,
+                ']' => {
+                    const label = text[pos + 1 .. j];
+                    // A non-empty label needs a non-whitespace character
+                    if (label.len > 0 and std.mem.indexOfNone(u8, label, " \t\n") == null) return null;
+                    return .{ .label = label, .end = j + 1 };
+                },
+                else => j += 1,
+            }
+        }
+        return null;
+    }
 
-                pos = k;
-                text_start = pos;
+    fn removeDelimiter(s: *Subject, d: *Delimiter) void {
+        if (d.prev) |p| p.next = d.next;
+        if (d.next) |n| n.prev = d.prev else s.delim_top = d.prev;
+        d.prev = null;
+        d.next = null;
+    }
+
+    // Resolves emphasis among the delimiters above `stack_bottom`, then
+    // removes them from the stack ("process emphasis" in the spec).
+    fn processEmphasis(self: *InlineParser, s: *Subject, stack_bottom: ?*Delimiter) !void {
+        // Delimiters are compared by key = position + 1 (0 = below all).
+        // openers_bottom[char][closer can open][closer length % 3]: openers
+        // with keys at or below this are known not to match such a closer.
+        // Positions rather than pointers, since delimiters get removed.
+        const base: usize = if (stack_bottom) |sb| sb.pos + 1 else 0;
+        var openers_bottom: [2][2][3]usize = undefined;
+        for (&openers_bottom) |*a| for (a) |*b| for (b) |*c| {
+            c.* = base;
+        };
+
+        // Start at the first delimiter above stack_bottom
+        var closer_opt: ?*Delimiter = null;
+        var d = s.delim_top;
+        while (d) |dd| {
+            if (dd == stack_bottom) break;
+            closer_opt = dd;
+            d = dd.prev;
+        }
+
+        while (closer_opt) |closer| {
+            if (!closer.can_close) {
+                closer_opt = closer.next;
                 continue;
             }
 
-            // Check for link or image
-            // Skip link parsing if we're already inside a link (no nested links allowed)
-            // Note: images inside image alt text ARE allowed - they just render as text
-            if ((ch == '[' or (ch == '!' and pos + 1 < text.len and text[pos + 1] == '[')) and
-                ((ch == '[' and !self.inside_link) or ch == '!')) {
-                const is_image = (ch == '!');
-                const link_start = if (is_image) pos + 1 else pos;
+            const ci: usize = if (closer.char == '*') 0 else 1;
+            const oi: usize = if (closer.can_open) 1 else 0;
+            const mi = closer.orig_num % 3;
 
-                // Find matching ]
-                // Must skip over code spans and backslash escapes
-                var bracket_depth: usize = 0;
-                var close_bracket: ?usize = null;
-                var j = link_start + 1;
-                while (j < text.len) {
-                    if (text[j] == '\\' and j + 1 < text.len) {
-                        j += 2; // Skip escaped character
-                        continue;
-                    }
-                    // Skip code spans
-                    if (text[j] == '`') {
-                        var tick_count: usize = 0;
-                        var k = j;
-                        while (k < text.len and text[k] == '`') {
-                            tick_count += 1;
-                            k += 1;
-                        }
-                        // Look for closing backticks
-                        var found_close = false;
-                        var m = k;
-                        while (m < text.len) {
-                            if (text[m] == '`') {
-                                var close_count: usize = 0;
-                                var n = m;
-                                while (n < text.len and text[n] == '`') {
-                                    close_count += 1;
-                                    n += 1;
-                                }
-                                if (close_count == tick_count) {
-                                    found_close = true;
-                                    j = n;
-                                    break;
-                                }
-                                m = n;
-                            } else {
-                                m += 1;
-                            }
-                        }
-                        if (!found_close) {
-                            j = k; // No closing backticks, skip opening ones
-                        }
-                        continue;
-                    }
-                    // Skip HTML tags and autolinks (anything in angle brackets)
-                    if (text[j] == '<') {
-                        var k = j + 1;
-                        // Find the closing >
-                        while (k < text.len and text[k] != '>' and text[k] != '\n') {
-                            if (text[k] == '\\' and k + 1 < text.len) {
-                                k += 2; // Skip escaped character
-                            } else {
-                                k += 1;
-                            }
-                        }
-                        if (k < text.len and text[k] == '>') {
-                            j = k + 1; // Skip past the closing >
-                            continue;
-                        }
-                    }
-                    if (text[j] == '[') {
-                        bracket_depth += 1;
-                    } else if (text[j] == ']') {
-                        if (bracket_depth == 0) {
-                            close_bracket = j;
-                            break;
-                        }
-                        bracket_depth -= 1;
-                    }
-                    j += 1;
+            // Look back for a matching opener
+            var opener_opt = closer.prev;
+            while (opener_opt) |op| {
+                if (op.pos + 1 <= openers_bottom[ci][oi][mi]) {
+                    opener_opt = null;
+                    break;
                 }
-
-                if (close_bracket) |cb| {
-                    // Check for inline link: (url "title")
-                    if (cb + 1 < text.len and text[cb + 1] == '(') {
-                        var paren_pos = cb + 2;
-
-                        // Skip whitespace
-                        while (paren_pos < text.len and (text[paren_pos] == ' ' or text[paren_pos] == '\t' or text[paren_pos] == '\n')) {
-                            paren_pos += 1;
-                        }
-
-                        // Parse URL
-                        var url_start = paren_pos;
-                        var url_end = paren_pos;
-
-                        // Check for angle-bracket URL
-                        if (paren_pos < text.len and text[paren_pos] == '<') {
-                            url_start = paren_pos + 1;
-                            paren_pos += 1;
-                            var found_closing = false;
-                            while (paren_pos < text.len) {
-                                if (text[paren_pos] == '\\' and paren_pos + 1 < text.len) {
-                                    // Skip escaped character
-                                    paren_pos += 2;
-                                    continue;
-                                }
-                                if (text[paren_pos] == '\n' or text[paren_pos] == '<') {
-                                    // Invalid - contains newline or <
-                                    break;
-                                }
-                                if (text[paren_pos] == '>') {
-                                    found_closing = true;
-                                    url_end = paren_pos;
-                                    paren_pos += 1;
-                                    break;
-                                }
-                                paren_pos += 1;
-                            }
-                            if (!found_closing) {
-                                // Invalid angle-bracket URL, reset and skip
-                                paren_pos = url_start - 1; // Reset to before '<'
-                            }
-                        } else {
-                            // Bare URL
-                            var paren_depth: usize = 0;
-                            while (paren_pos < text.len) {
-                                const c = text[paren_pos];
-
-                                // Handle backslash escapes
-                                if (c == '\\' and paren_pos + 1 < text.len and scanner.isAsciiPunctuation(text[paren_pos + 1])) {
-                                    // Skip the backslash and the escaped character
-                                    paren_pos += 2;
-                                    continue;
-                                }
-
-                                if (c == '(') {
-                                    paren_depth += 1;
-                                } else if (c == ')') {
-                                    if (paren_depth == 0) break;
-                                    paren_depth -= 1;
-                                } else if (c == ' ' or c == '\t' or c == '\n') {
-                                    break;
-                                } else if (scanner.isControl(c)) {
-                                    // Control characters are not allowed
-                                    break;
-                                }
-                                paren_pos += 1;
-                            }
-                            url_end = paren_pos;
-                        }
-
-                        // Skip whitespace
-                        while (paren_pos < text.len and (text[paren_pos] == ' ' or text[paren_pos] == '\t' or text[paren_pos] == '\n')) {
-                            paren_pos += 1;
-                        }
-
-                        // Try to parse title
-                        var title: ?[]const u8 = null;
-                        if (paren_pos < text.len and (text[paren_pos] == '"' or text[paren_pos] == '\'' or text[paren_pos] == '(')) {
-                            const title_delim = text[paren_pos];
-                            const closing_delim = if (title_delim == '(') ')' else title_delim;
-                            paren_pos += 1;
-                            const title_start = paren_pos;
-
-                            // Find closing delimiter
-                            while (paren_pos < text.len and text[paren_pos] != closing_delim) {
-                                if (text[paren_pos] == '\\' and paren_pos + 1 < text.len) {
-                                    paren_pos += 1; // Skip escaped character
-                                }
-                                paren_pos += 1;
-                            }
-
-                            if (paren_pos < text.len) {
-                                title = text[title_start..paren_pos];
-                                paren_pos += 1; // Skip closing delimiter
-
-                                // Skip trailing whitespace
-                                while (paren_pos < text.len and (text[paren_pos] == ' ' or text[paren_pos] == '\t' or text[paren_pos] == '\n')) {
-                                    paren_pos += 1;
-                                }
-                            }
-                        }
-
-                        // Check for closing )
-                        if (paren_pos < text.len and text[paren_pos] == ')') {
-                            // Extract link text
-                            const link_text = text[link_start + 1 .. cb];
-
-                            // First, parse link text to check if it contains links (for images, skip this check)
-                            if (!is_image) {
-                                const temp_container = try Node.create(self.arena_allocator, .paragraph);
-                                const was_inside_link = self.inside_link;
-                                self.inside_link = false; // Allow links in the trial parse
-                                try self.parseInlines(temp_container, link_text);
-                                self.inside_link = was_inside_link;
-
-                                // If the link text contains a link, don't create this link
-                                if (containsLink(temp_container)) {
-                                    // Just advance past the '[' and continue parsing
-                                    pos += 1;
-                                    continue;
-                                }
-                            }
-
-                            // Flush any pending text
-                            if (pos > text_start) {
-                                try self.addTextNode(parent, text[text_start..pos]);
-                            }
-
-                            // Extract URL
-                            const url = text[url_start..url_end];
-
-                            // Process backslash escapes and HTML entities in URL and title
-                            const processed_url = try self.processEscapesAndEntities(url);
-                            defer self.allocator.free(processed_url);
-                            const processed_title = if (title) |t| blk: {
-                                const pt = try self.processEscapesAndEntities(t);
-                                break :blk pt;
-                            } else null;
-                            defer if (processed_title) |pt| self.allocator.free(pt);
-
-                            // Create link or image node
-                            const link_node = if (is_image)
-                                try Node.create(self.arena_allocator, .image)
-                            else
-                                try Node.create(self.arena_allocator, .link);
-
-                            link_node.link_url = try self.arena_allocator.dupe(u8, processed_url);
-                            link_node.link_title = if (processed_title) |pt| try self.arena_allocator.dupe(u8, pt) else null;
-
-                            // Parse link/image text as inlines (set inside_link/inside_image flag to prevent nesting)
-                            if (is_image) {
-                                const was_inside_image = self.inside_image;
-                                self.inside_image = true;
-                                try self.parseInlines(link_node, link_text);
-                                self.inside_image = was_inside_image;
-                            } else {
-                                const was_inside_link = self.inside_link;
-                                self.inside_link = true;
-                                try self.parseInlines(link_node, link_text);
-                                self.inside_link = was_inside_link;
-                            }
-
-                            parent.appendChild(link_node);
-
-                            pos = paren_pos + 1;
-                            text_start = pos;
-                            continue;
-                        }
-                    }
-
-                    // Try reference link
-                    // Check for [text][ref], [text][], or [text]
-                    var ref_label: ?[]const u8 = null;
-                    var end_pos = cb + 1;
-
-                    if (cb + 1 < text.len and text[cb + 1] == '[') {
-                        // [text][ref] or [text][]
-                        const ref_start = cb + 2;
-                        var ref_end = ref_start;
-                        var valid_label = true;
-                        while (ref_end < text.len) : (ref_end += 1) {
-                            if (text[ref_end] == '\\' and ref_end + 1 < text.len) {
-                                ref_end += 1; // Skip escaped character
-                                continue;
-                            }
-                            if (text[ref_end] == ']') break;
-                            if (text[ref_end] == '[') {
-                                // Unescaped [ in reference label is not allowed
-                                valid_label = false;
-                                break;
-                            }
-                        }
-                        if (ref_end < text.len and valid_label) {
-                            if (ref_end == ref_start) {
-                                // [text][] - use text as label
-                                ref_label = text[link_start + 1 .. cb];
-                            } else {
-                                // [text][ref] - use ref as label
-                                ref_label = text[ref_start..ref_end];
-                            }
-                            end_pos = ref_end + 1;
-                        }
-                    } else {
-                        // [text] - use text as label
-                        ref_label = text[link_start + 1 .. cb];
-                    }
-
-                    if (ref_label) |label| {
-                        // Normalize and look up in refmap
-                        const normalized_label = try self.normalizeRefLabel(label);
-                        defer self.allocator.free(normalized_label);
-
-                        if (self.refmap.get(normalized_label)) |ref_def| {
-                            // Extract link text
-                            const link_text = text[link_start + 1 .. cb];
-
-                            // First, parse link text to check if it contains links (for images, skip this check)
-                            if (!is_image) {
-                                const temp_container = try Node.create(self.arena_allocator, .paragraph);
-                                const was_inside_link = self.inside_link;
-                                self.inside_link = false; // Allow links in the trial parse
-                                try self.parseInlines(temp_container, link_text);
-                                self.inside_link = was_inside_link;
-
-                                // If the link text contains a link, don't create this link
-                                if (containsLink(temp_container)) {
-                                    // Just advance past the '[' and continue parsing
-                                    pos += 1;
-                                    continue;
-                                }
-                            }
-
-                            // Flush any pending text
-                            if (pos > text_start) {
-                                try self.addTextNode(parent, text[text_start..pos]);
-                            }
-
-                            // Create link or image node
-                            const link_node = if (is_image)
-                                try Node.create(self.arena_allocator, .image)
-                            else
-                                try Node.create(self.arena_allocator, .link);
-
-                            link_node.link_url = ref_def.url;
-                            link_node.link_title = ref_def.title;
-
-                            // Parse link/image text as inlines (set inside_link/inside_image flag to prevent nesting)
-                            if (is_image) {
-                                const was_inside_image = self.inside_image;
-                                self.inside_image = true;
-                                try self.parseInlines(link_node, link_text);
-                                self.inside_image = was_inside_image;
-                            } else {
-                                const was_inside_link = self.inside_link;
-                                self.inside_link = true;
-                                try self.parseInlines(link_node, link_text);
-                                self.inside_link = was_inside_link;
-                            }
-
-                            parent.appendChild(link_node);
-
-                            pos = end_pos;
-                            text_start = pos;
-                            continue;
-                        }
-                    }
+                if (op.can_open and op.char == closer.char) {
+                    // Rule of 3: if either can both open and close, the sum of
+                    // lengths can't be a multiple of 3 unless both are
+                    const odd_match = (closer.can_open or op.can_close) and
+                        closer.orig_num % 3 != 0 and
+                        (op.orig_num + closer.orig_num) % 3 == 0;
+                    if (!odd_match) break;
                 }
+                opener_opt = op.prev;
             }
 
-            // Check for HTML entity
-            if (ch == '&') {
-                if (entities.decodeEntity(text, pos)) |result| {
-                    // Flush any pending text
-                    if (pos > text_start) {
-                        try self.addTextNode(parent, text[text_start..pos]);
-                    }
-
-                    // Add the decoded entity as text
-                    try self.addTextNode(parent, result.str);
-                    pos += result.len;
-                    text_start = pos;
-                    continue;
-                }
+            if (opener_opt) |opener| {
+                closer_opt = try self.insertEmphasis(s, opener, closer);
+            } else {
+                const next = closer.next;
+                // Nothing at or below here can match closers like this one
+                openers_bottom[ci][oi][mi] = if (closer.prev) |p| @max(base, p.pos + 1) else base;
+                if (!closer.can_open) removeDelimiter(s, closer);
+                closer_opt = next;
             }
-
-            // Check for backslash escape
-            if (ch == '\\' and pos + 1 < text.len) {
-                const next_ch = text[pos + 1];
-                if (isAsciiPunctuation(next_ch)) {
-                    // Flush any pending text
-                    if (pos > text_start) {
-                        try self.addTextNode(parent, text[text_start..pos]);
-                    }
-
-                    // Add the escaped character as text
-                    try self.addTextNode(parent, text[pos + 1 .. pos + 2]);
-                    pos += 2;
-                    text_start = pos;
-                    continue;
-                }
-            }
-
-            // Check for hard line break (two spaces + newline or backslash + newline)
-            if (ch == '\n') {
-                var has_hard_break = false;
-                var text_end = pos;
-                
-                // Check if preceded by two or more spaces
-                if (pos >= 2 and text[pos - 1] == ' ' and text[pos - 2] == ' ') {
-                    has_hard_break = true;
-                    // Remove ALL trailing spaces from pending text
-                    text_end = pos - 1;
-                    while (text_end > text_start and text[text_end - 1] == ' ') {
-                        text_end -= 1;
-                    }
-                } 
-                // Check if preceded by backslash
-                else if (pos >= 1 and text[pos - 1] == '\\') {
-                    has_hard_break = true;
-                    // Remove the backslash from pending text
-                    text_end = pos - 1;
-                }
-
-                if (has_hard_break) {
-                    // Add text before the line break marker
-                    if (text_end > text_start) {
-                        try self.addTextNode(parent, text[text_start .. text_end]);
-                    }
-                    const br = try Node.create(self.arena_allocator, .linebreak);
-                    parent.appendChild(br);
-                    pos += 1;
-                    text_start = pos;
-                    continue;
-                } else {
-                    // Soft break
-                    if (pos > text_start) {
-                        try self.addTextNode(parent, text[text_start..pos]);
-                    }
-                    const sb = try Node.create(self.arena_allocator, .softbreak);
-                    parent.appendChild(sb);
-                    pos += 1;
-                    text_start = pos;
-                    continue;
-                }
-            }
-            pos += 1;
         }
 
-        // Flush any remaining text
-        if (pos > text_start) {
-            try self.addTextNode(parent, text[text_start..pos]);
+        // All delimiters above stack_bottom are done
+        while (s.delim_top) |top| {
+            if (top == stack_bottom) break;
+            removeDelimiter(s, top);
+        }
+    }
+
+    // Wraps the nodes between a matched opener and closer in an emphasis or
+    // strong node. Returns the closer to continue with.
+    fn insertEmphasis(self: *InlineParser, s: *Subject, opener: *Delimiter, closer: *Delimiter) !?*Delimiter {
+        const use: usize = if (opener.num >= 2 and closer.num >= 2) 2 else 1;
+        opener.num -= use;
+        closer.num -= use;
+        opener.node.literal = opener.node.literal.?[0..opener.num];
+        closer.node.literal = closer.node.literal.?[0..closer.num];
+
+        const emph = try Node.create(self.arena_allocator, if (use == 2) .strong else .emph);
+        var child = opener.node.next;
+        while (child) |c| {
+            if (c == closer.node) break;
+            const next = c.next;
+            c.unlink();
+            emph.appendChild(c);
+            child = next;
+        }
+        opener.node.insertAfter(emph);
+
+        // Delimiters between opener and closer can no longer match
+        var between = closer.prev;
+        while (between) |b| {
+            if (b == opener) break;
+            const prev = b.prev;
+            removeDelimiter(s, b);
+            between = prev;
         }
 
-        // Process emphasis delimiters
-        if (delimiters.items.len > 0) {
-            // Create a sentinel node for the bottom of the stack
-            var stack_bottom = Delimiter{
-                .char = 0,
-                .num = 0,
-                .orig_num = 0,
-                .node = undefined, // Won't be used
-                .can_open = false,
-                .can_close = false,
-                .prev = null,
-                .next = delimiters.items[0],
-            };
-            // Link the first delimiter to the sentinel
-            delimiters.items[0].prev = &stack_bottom;
-
-            try self.processEmphasisStack(parent, &stack_bottom);
+        if (opener.num == 0) {
+            opener.node.unlink();
+            removeDelimiter(s, opener);
         }
+        if (closer.num == 0) {
+            const next = closer.next;
+            closer.node.unlink();
+            removeDelimiter(s, closer);
+            return next;
+        }
+        return closer;
     }
 
     fn addTextNode(self: *InlineParser, parent: *Node, text: []const u8) !void {
         if (text.len == 0) return;
         const node = try Node.create(self.arena_allocator, .text);
-        node.literal = try self.arena_allocator.dupe(u8, text);
+        node.literal = text;
         parent.appendChild(node);
     }
 
-    // Check if a node or any of its descendants contains a link
-    fn containsLink(node: *Node) bool {
-        if (node.type == .link) return true;
-
-        var it = node.descendants();
-        while (it.next()) |d| {
-            if (d.type == .link) return true;
-        }
-        return false;
-    }
 
     // Convert line endings to spaces (for code spans)
     // Does NOT collapse multiple spaces - only converts newlines
@@ -1341,7 +1087,7 @@ pub const InlineParser = struct {
         return null;
     }
 
-    fn parseRawHtml(self: *InlineParser, text: []const u8, pos: usize) !?usize {
+    fn parseRawHtml(self: *InlineParser, text: []const u8, pos: usize, memo: *ScanMemo) ?usize {
         _ = self;
         if (pos >= text.len or text[pos] != '<') return null;
 
@@ -1367,13 +1113,9 @@ pub const InlineParser = struct {
             }
 
             // General case: <!-- text --> where text doesn't contain -->
-            // Find closing -->
-            while (i + 2 < text.len) {
-                if (text[i] == '-' and text[i + 1] == '-' and text[i + 2] == '>') {
-                    return i + 3 - pos;
-                }
-                i += 1;
-            }
+            if (memo.no_comment_end) return null;
+            if (std.mem.indexOfPos(u8, text, i, "-->")) |e| return e + 3 - pos;
+            memo.no_comment_end = true;
             return null;
         }
 
@@ -1381,12 +1123,9 @@ pub const InlineParser = struct {
         if (ch == '?') {
             i += 1;
             // Find closing ?>
-            while (i + 1 < text.len) {
-                if (text[i] == '?' and text[i + 1] == '>') {
-                    return i + 2 - pos;
-                }
-                i += 1;
-            }
+            if (memo.no_pi_end) return null;
+            if (std.mem.indexOfPos(u8, text, i, "?>")) |e| return e + 2 - pos;
+            memo.no_pi_end = true;
             return null;
         }
 
@@ -1394,12 +1133,9 @@ pub const InlineParser = struct {
         if (ch == '!' and i + 1 < text.len and isUppercaseAlpha(text[i + 1])) {
             i += 1;
             // Find closing >
-            while (i < text.len) {
-                if (text[i] == '>') {
-                    return i + 1 - pos;
-                }
-                i += 1;
-            }
+            if (memo.no_decl_end) return null;
+            if (std.mem.indexOfScalarPos(u8, text, i, '>')) |e| return e + 1 - pos;
+            memo.no_decl_end = true;
             return null;
         }
 
@@ -1409,12 +1145,9 @@ pub const InlineParser = struct {
             if (std.mem.eql(u8, cdata, "![CDATA[")) {
                 i += 8;
                 // Find closing ]]>
-                while (i + 2 < text.len) {
-                    if (text[i] == ']' and text[i + 1] == ']' and text[i + 2] == '>') {
-                        return i + 3 - pos;
-                    }
-                    i += 1;
-                }
+                if (memo.no_cdata_end) return null;
+                if (std.mem.indexOfPos(u8, text, i, "]]>")) |e| return e + 3 - pos;
+                memo.no_cdata_end = true;
                 return null;
             }
         }

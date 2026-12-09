@@ -44,6 +44,10 @@ pub const BlockParser = struct {
     // with `tip` incrementally (see syncOpenPath). open_path[d - 1] is the
     // open node at depth d.
     open_path: std.ArrayList(*Node),
+    // Address in the current line where the last failed thematic break scan
+    // stopped (and the line it belongs to). See parseThematicBreak.
+    thematic_break_kill_addr: usize,
+    thematic_break_kill_line: usize,
 
     const PartialRefDef = struct {
         label: []const u8,
@@ -84,6 +88,8 @@ pub const BlockParser = struct {
             .blank_line_before_next_item = false,
             .pending_content = null,
             .open_path = .{},
+            .thematic_break_kill_addr = 0,
+            .thematic_break_kill_line = 0,
         };
     }
 
@@ -793,13 +799,36 @@ pub const BlockParser = struct {
         const ch = s[0];
         if (ch != '-' and ch != '*' and ch != '_') return false;
 
+        // If an earlier scan of this line failed at a later point, this one
+        // fails there too: everything between was marker chars or spaces.
+        // This keeps lines like `- - - - ... x` linear rather than rescanning
+        // the rest of the line at every nesting level.
+        // Only content that is a slice of the original line takes part
+        // (content can be a copy when a tab was partially consumed).
+        const start_addr = @intFromPtr(s.ptr);
+        const line_addr = @intFromPtr(self.current_line_original.ptr);
+        const in_line = start_addr >= line_addr and start_addr < line_addr + self.current_line_original.len;
+        if (in_line and self.thematic_break_kill_line == self.line_number and
+            start_addr < self.thematic_break_kill_addr)
+        {
+            return false;
+        }
+
         var count: usize = 0;
-        for (s) |c| {
+        const fail_at: ?usize = for (s, 0..) |c, i| {
             if (c == ch) {
                 count += 1;
             } else if (c != ' ' and c != '\t') {
-                return false;
+                break i;
             }
+        } else if (count < 3) s.len else null;
+
+        if (fail_at) |i| {
+            if (in_line) {
+                self.thematic_break_kill_line = self.line_number;
+                self.thematic_break_kill_addr = start_addr + i;
+            }
+            return false;
         }
 
         if (count >= 3) {

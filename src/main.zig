@@ -1,11 +1,19 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Parser = @import("parser.zig").Parser;
 const HtmlRenderer = @import("html.zig").HtmlRenderer;
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    // Leak-checking allocator in safe builds; a fast one otherwise (the
+    // debug allocator maps and unmaps pages constantly on large inputs)
+    var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
+    const allocator, const is_debug = switch (builtin.mode) {
+        .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
+        .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },
+    };
+    defer if (is_debug) {
+        _ = debug_allocator.deinit();
+    };
 
     // Parse command line arguments
     var args = try std.process.argsWithAllocator(allocator);

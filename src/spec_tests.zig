@@ -4,10 +4,9 @@
 //! The spec.txt file is a copy of tests/spec.txt and should be updated when the
 //! spec changes.
 //!
-//! Skipped tests (8 total):
+//! Skipped tests (3 total):
 //! - Example 5: Tabs edge case in code blocks within lists
-//! - Examples 259, 260, 319: Tight/loose list detection edge cases
-//! - Examples 411, 412, 415, 429: Complex emphasis/strong nesting
+//! - Examples 260, 319: Tight/loose list detection edge cases
 
 const std = @import("std");
 const Parser = @import("parser.zig").Parser;
@@ -16,14 +15,12 @@ const HtmlRenderer = @import("html.zig").HtmlRenderer;
 const SkipReason = enum {
     tabs_edge_case,
     tight_loose_detection,
-    complex_emphasis_nesting,
 };
 
 fn shouldSkip(example_num: usize) ?SkipReason {
     return switch (example_num) {
         5 => .tabs_edge_case,
-        259, 260, 319 => .tight_loose_detection,
-        411, 412, 415, 429 => .complex_emphasis_nesting,
+        260, 319 => .tight_loose_detection,
         else => null,
     };
 }
