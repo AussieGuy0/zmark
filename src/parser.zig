@@ -8,6 +8,7 @@ const InlineParser = @import("inlines.zig").InlineParser;
 
 // Re-export for library usage
 pub const html = @import("html.zig");
+pub const commonmark = @import("commonmark.zig");
 pub const node = @import("node.zig");
 
 pub const Options = struct {
@@ -111,6 +112,10 @@ test "smart punctuation" {
     const out = try renderer.render(try parser.parse("'a' -- b..."));
     defer allocator.free(out);
     try std.testing.expectEqualStrings("<p>'a' -- b...</p>\n", out);
+}
+
+test {
+    _ = commonmark;
 }
 
 test "parser basic" {

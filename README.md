@@ -9,6 +9,7 @@ A pure Zig CommonMark-compliant markdown parser.
 - Optional smart punctuation (curly quotes, en/em dashes, ellipses), as cmark's `--smart`
 - Clean AST representation
 - HTML rendering, safe by default
+- CommonMark rendering (normalized markdown that parses back to the same document)
 
 ## Building
 
@@ -77,6 +78,19 @@ suitable for untrusted input. To render everything as written:
 var renderer = try zmark.html.HtmlRenderer.initWithOptions(allocator, .{ .unsafe = true });
 ```
 
+#### CommonMark output
+
+`CommonMarkRenderer` writes the document back out as CommonMark, in a
+normalized form: ATX headings, fenced code blocks, `*` emphasis and inline
+links, with backslash escapes wherever text could be read as markup.
+
+```zig
+var renderer = zmark.commonmark.CommonMarkRenderer.init(allocator, .{});
+defer renderer.deinit();
+const markdown = try renderer.render(ast);
+defer allocator.free(markdown);
+```
+
 ### As a CLI tool
 
 ```bash
@@ -89,6 +103,9 @@ var renderer = try zmark.html.HtmlRenderer.initWithOptions(allocator, .{ .unsafe
 # Smart punctuation
 ./zig-out/bin/zmark --smart < input.md > output.html
 
+# Normalized CommonMark instead of HTML
+./zig-out/bin/zmark -t commonmark < input.md > output.md
+
 # Or use zig build run
 zig build run < input.md > output.html
 ```
@@ -96,7 +113,8 @@ zig build run < input.md > output.html
 ### Running Tests
 
 ```bash
-# Run all tests (including the CommonMark spec and cmark regression tests)
+# Run all tests (including the CommonMark spec, cmark's regression and smart
+# punctuation tests, and round trips through the CommonMark renderer)
 zig build test
 ```
 
@@ -108,6 +126,7 @@ cd tests
 python3 spec_tests.py --spec spec.txt --program ../zig-out/bin/zmark
 python3 spec_tests.py --spec regression.txt --program ../zig-out/bin/zmark
 python3 spec_tests.py --spec smart_punct.txt --program "../zig-out/bin/zmark --smart"
+python3 roundtrip_tests.py --spec spec.txt --program ../zig-out/bin/zmark
 python3 entity_tests.py --program ../zig-out/bin/zmark
 python3 pathological_tests.py --program ../zig-out/bin/zmark
 ```
@@ -124,6 +143,7 @@ zmark/
 │   ├── node.zig           # AST node definitions
 │   ├── scanner.zig        # Input scanning utilities
 │   ├── html.zig           # HTML renderer
+│   ├── commonmark.zig     # CommonMark renderer
 │   ├── entities.zig       # HTML entity handling
 │   ├── spec_tests.zig     # CommonMark spec test runner
 │   └── utils.zig          # Utility functions

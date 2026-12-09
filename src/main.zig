@@ -1,6 +1,9 @@
 const std = @import("std");
 const Parser = @import("parser.zig").Parser;
 const HtmlRenderer = @import("html.zig").HtmlRenderer;
+const CommonMarkRenderer = @import("commonmark.zig").CommonMarkRenderer;
+
+const Format = enum { html, commonmark };
 
 pub fn main(init: std.process.Init) !void {
     // `init.gpa` leak-checks in Debug/ReleaseSafe and is a fast
@@ -16,8 +19,16 @@ pub fn main(init: std.process.Init) !void {
 
     var unsafe_mode = false;
     var smart_mode = false;
+    var format: Format = .html;
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--unsafe")) {
+        if (std.mem.eql(u8, arg, "-t") or std.mem.eql(u8, arg, "--to")) {
+            const name = args.next() orelse {
+                try fail(io, "zmark: " ++ "-t needs a format (html or commonmark)\n");
+            };
+            format = std.meta.stringToEnum(Format, name) orelse {
+                try fail(io, "zmark: unknown format; use html or commonmark\n");
+            };
+        } else if (std.mem.eql(u8, arg, "--unsafe")) {
             unsafe_mode = true;
         } else if (std.mem.eql(u8, arg, "--smart")) {
             smart_mode = true;
@@ -42,15 +53,26 @@ pub fn main(init: std.process.Init) !void {
 
     const ast = try parser.parse(input);
 
-    // Render HTML
-    var renderer = try HtmlRenderer.initWithOptions(allocator, .{ .unsafe = unsafe_mode });
-    defer renderer.deinit();
+    const output = switch (format) {
+        .html => blk: {
+            var renderer = try HtmlRenderer.initWithOptions(allocator, .{ .unsafe = unsafe_mode });
+            defer renderer.deinit();
+            break :blk try renderer.render(ast);
+        },
+        .commonmark => blk: {
+            var renderer = CommonMarkRenderer.init(allocator, .{ .smart = smart_mode });
+            defer renderer.deinit();
+            break :blk try renderer.render(ast);
+        },
+    };
+    defer allocator.free(output);
 
-    const html = try renderer.render(ast);
-    defer allocator.free(html);
+    try std.Io.File.stdout().writeStreamingAll(io, output);
+}
 
-    // Write output to stdout
-    try std.Io.File.stdout().writeStreamingAll(io, html);
+fn fail(io: std.Io, msg: []const u8) !noreturn {
+    try std.Io.File.stderr().writeStreamingAll(io, msg);
+    std.process.exit(1);
 }
 
 fn printHelp(io: std.Io) !void {
@@ -64,10 +86,12 @@ fn printHelp(io: std.Io) !void {
         \\  --version  Show version information
         \\  --unsafe   Render raw HTML and dangerous links (javascript: etc.)
         \\             as written. By default they are omitted.
+        \\  -t, --to FORMAT
+        \\             Output format: html (default) or commonmark
         \\  --smart    Use smart punctuation: curly quotes, en/em dashes
         \\             for -- and ---, and an ellipsis for ...
         \\
-        \\Reads markdown from stdin and writes HTML to stdout.
+        \\Reads markdown from stdin and writes the output to stdout.
         \\
     ;
     try std.Io.File.stdout().writeStreamingAll(io, msg);

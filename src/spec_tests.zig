@@ -8,6 +8,14 @@ const std = @import("std");
 const Parser = @import("parser.zig").Parser;
 const ParserOptions = @import("parser.zig").Options;
 const HtmlRenderer = @import("html.zig").HtmlRenderer;
+const CommonMarkRenderer = @import("commonmark.zig").CommonMarkRenderer;
+
+const RunConfig = struct {
+    parser: ParserOptions = .{},
+    // Render to CommonMark and parse that again before rendering HTML, so
+    // the CommonMark output must preserve the document
+    roundtrip: bool = false,
+};
 
 const TestCase = struct {
     example: usize,
@@ -216,11 +224,21 @@ fn normalizeHtml(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
     return result.toOwnedSlice(allocator);
 }
 
-fn runTest(allocator: std.mem.Allocator, tc: TestCase, options: ParserOptions) !void {
-    var parser = try Parser.initWithOptions(allocator, options);
+fn runTest(allocator: std.mem.Allocator, tc: TestCase, config: RunConfig) !void {
+    var parser = try Parser.initWithOptions(allocator, config.parser);
     defer parser.deinit();
 
-    const root = try parser.parse(tc.markdown);
+    var root = try parser.parse(tc.markdown);
+
+    var reparser: ?Parser = null;
+    defer if (reparser) |*p| p.deinit();
+    if (config.roundtrip) {
+        var cm_renderer = CommonMarkRenderer.init(allocator, .{ .smart = config.parser.smart });
+        defer cm_renderer.deinit();
+        const commonmark = try cm_renderer.render(root);
+        reparser = try Parser.initWithOptions(allocator, config.parser);
+        root = try reparser.?.parse(commonmark);
+    }
 
     // The spec's expected output includes raw HTML
     var renderer = try HtmlRenderer.initWithOptions(allocator, .{ .unsafe = true });
@@ -244,7 +262,7 @@ fn runTest(allocator: std.mem.Allocator, tc: TestCase, options: ParserOptions) !
     }
 }
 
-fn runSpecFile(path: []const u8, title: []const u8, options: ParserOptions) !void {
+fn runSpecFile(path: []const u8, title: []const u8, config: RunConfig) !void {
     const allocator = std.testing.allocator;
 
     var passed: usize = 0;
@@ -264,7 +282,7 @@ fn runSpecFile(path: []const u8, title: []const u8, options: ParserOptions) !voi
 
     while (try iter.next()) |tc| {
         total += 1;
-        runTest(arena_alloc, tc, options) catch {
+        runTest(arena_alloc, tc, config) catch {
             failed += 1;
             continue;
         };
@@ -289,7 +307,13 @@ test "cmark regression tests" {
 }
 
 test "cmark smart punctuation tests" {
-    try runSpecFile("tests/smart_punct.txt", "cmark Smart Punctuation Test Results", .{ .smart = true });
+    try runSpecFile("tests/smart_punct.txt", "cmark Smart Punctuation Test Results", .{ .parser = .{ .smart = true } });
+}
+
+test "CommonMark output round trip" {
+    try runSpecFile("tests/spec.txt", "CommonMark Round Trip: spec", .{ .roundtrip = true });
+    try runSpecFile("tests/regression.txt", "CommonMark Round Trip: regressions", .{ .roundtrip = true });
+    try runSpecFile("tests/smart_punct.txt", "CommonMark Round Trip: smart punctuation", .{ .parser = .{ .smart = true }, .roundtrip = true });
 }
 
 test "spec test iterator works" {
@@ -339,4 +363,8 @@ test "regressions" {
     try expectHtml("- a\n  - b\n\n    c\n", "<ul>\n<li>a\n<ul>\n<li><p>b</p>\n<p>c</p>\n</li>\n</ul>\n</li>\n</ul>\n");
     // NUL is replaced with U+FFFD
     try expectHtml("a\x00b", "<p>a\u{FFFD}b</p>\n");
+    // A fenced code block holding one empty line isn't empty
+    try expectHtml("```\n\n```\n", "<pre><code>\n</code></pre>\n");
+    try expectHtml("```\n```\n", "<pre><code></code></pre>\n");
+    try expectHtml("    a\n\n    b\n\n\n", "<pre><code>a\n\nb\n</code></pre>\n");
 }
