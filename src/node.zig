@@ -43,25 +43,12 @@ pub const RefDef = struct {
     title: ?[]const u8,
 };
 
-pub const Node = struct {
-    type: NodeType,
-
-    // Tree structure
-    parent: ?*Node = null,
-    first_child: ?*Node = null,
-    last_child: ?*Node = null,
-    prev: ?*Node = null,
-    next: ?*Node = null,
-
-    // Content
-    literal: ?[]const u8 = null,
-
-    // Attributes for specific node types
+/// Attributes of block nodes, kept apart from Node so the far more numerous
+/// inline nodes stay small
+pub const BlockInfo = struct {
     heading_level: u8 = 0,
     list_data: ?ListData = null,
-    code_info: ?[]const u8 = null, // Language info for code blocks
-    link_url: ?[]const u8 = null,
-    link_title: ?[]const u8 = null,
+    code_info: ?[]const u8 = null, // Info string of a fenced code block
 
     // List item content indentation (spaces needed for content to be part of item)
     indent: usize = 0,
@@ -78,31 +65,88 @@ pub const Node = struct {
     depth: usize = 0,
     // Nearest block quote among this node and its ancestors
     nearest_block_quote: ?*Node = null,
-    // Whether this node or one of its ancestors is a list item
-    in_list_item: bool = false,
     // Set once the block parser has marked every list item from here up to
     // the root as having a trailing blank line
     trailing_blank_marked_up: bool = false,
 
-    // Source location
+    // Source lines
     start_line: usize = 0,
     end_line: usize = 0,
-    start_column: usize = 0,
+};
 
+/// Destination and title of a link or image
+pub const LinkInfo = struct {
+    url: ?[]const u8 = null,
+    title: ?[]const u8 = null,
+};
+
+pub const Node = struct {
+    type: NodeType,
+
+    // Tree structure
+    parent: ?*Node = null,
+    first_child: ?*Node = null,
+    last_child: ?*Node = null,
+    prev: ?*Node = null,
+    next: ?*Node = null,
+
+    // Content
+    literal: ?[]const u8 = null,
+
+    // Attributes for blocks, links and images (see blk and lnk)
+    ext: Ext = .{ .none = {} },
+
+    const Ext = union {
+        none: void,
+        block: *BlockInfo,
+        link: *LinkInfo,
+    };
+
+    pub fn isBlock(t: NodeType) bool {
+        return @intFromEnum(t) <= @intFromEnum(NodeType.thematic_break);
+    }
+
+    /// Creates a node. Block, link and image nodes get their attributes in
+    /// the same allocation.
     pub fn create(allocator: std.mem.Allocator, node_type: NodeType) !*Node {
+        if (isBlock(node_type)) {
+            const B = struct { node: Node, info: BlockInfo };
+            const b = try allocator.create(B);
+            b.* = .{ .node = .{ .type = node_type }, .info = .{} };
+            b.node.ext = .{ .block = &b.info };
+            return &b.node;
+        }
+        if (node_type == .link or node_type == .image) {
+            const L = struct { node: Node, info: LinkInfo };
+            const l = try allocator.create(L);
+            l.* = .{ .node = .{ .type = node_type }, .info = .{} };
+            l.node.ext = .{ .link = &l.info };
+            return &l.node;
+        }
         const node = try allocator.create(Node);
-        node.* = Node{
-            .type = node_type,
-        };
+        node.* = .{ .type = node_type };
         return node;
+    }
+
+    /// Attributes of a block node
+    pub inline fn blk(self: *const Node) *BlockInfo {
+        return self.ext.block;
+    }
+
+    /// Destination and title of a link or image node
+    pub inline fn lnk(self: *const Node) *LinkInfo {
+        return self.ext.link;
     }
 
     fn setParent(self: *Node, parent: ?*Node) void {
         self.parent = parent;
         const p = parent orelse return;
-        self.depth = p.depth + 1;
-        self.nearest_block_quote = if (self.type == .block_quote) self else p.nearest_block_quote;
-        self.in_list_item = self.type == .list_item or p.in_list_item;
+        // Ancestor info only matters for blocks, whose parents are blocks
+        if (!isBlock(self.type)) return;
+        const info = self.blk();
+        const pinfo = p.blk();
+        info.depth = pinfo.depth + 1;
+        info.nearest_block_quote = if (self.type == .block_quote) self else pinfo.nearest_block_quote;
     }
 
     pub fn appendChild(self: *Node, child: *Node) void {

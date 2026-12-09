@@ -52,6 +52,16 @@ pub const BlockParser = struct {
     literal_node: ?*Node = null,
     literal_buf: std.ArrayList(u8) = .empty,
     literal_lines: usize = 0,
+    // The run of spaces and tabs in the current line around the container
+    // matching position: matching moves forward through it, so its end is
+    // found once rather than rescanned for every open container (which is
+    // quadratic in the nesting depth)
+    ws_valid: bool = false,
+    ws_from: usize = 0,
+    ws_end: usize = 0,
+    ws_last_tab: ?usize = null,
+    // The current line contains a tab
+    line_has_tab: bool = false,
     // Open containers from just below the root down to the tip, kept in sync
     // with `tip` incrementally (see syncOpenPath). open_path[d - 1] is the
     // open node at depth d.
@@ -121,14 +131,15 @@ pub const BlockParser = struct {
     }
 
     pub fn parse(self: *BlockParser, input: []const u8) !void {
-        // Normalize line endings and split into lines
-        const normalized = try scanner.normalizeLineEndings(self.allocator, input);
-        defer self.allocator.free(normalized);
+        // Normalize line endings (copying only if there's a CR)
+        const has_cr = std.mem.indexOfScalar(u8, input, '\r') != null;
+        const normalized = if (has_cr) try scanner.normalizeLineEndings(self.allocator, input) else input;
+        defer if (has_cr) self.allocator.free(normalized);
 
-        self.lines = try scanner.splitLines(self.allocator, normalized);
-
-        // Process each line
-        for (self.lines.items) |line| {
+        // Process each line (a final newline doesn't start another line)
+        var lines = std.mem.splitScalar(u8, normalized, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0 and lines.index == null) break;
             self.line_number += 1;
             try self.incorporateLine(line);
         }
@@ -157,8 +168,10 @@ pub const BlockParser = struct {
         self.is_lazy_continuation = false; // Reset at start of each line
         self.line_is_refdef = false;
         self.current_line_original = line; // Store original line for refdef tracking
+        self.ws_valid = false;
 
-        const is_blank = utils.isBlankLine(line);
+        self.line_has_tab = std.mem.indexOfScalar(u8, line, '\t') != null;
+        const is_blank = self.whitespaceEnd(line, 0) == line.len;
 
         // Check if line is blank
         if (is_blank) {
@@ -192,8 +205,8 @@ pub const BlockParser = struct {
             }
 
             // Mark empty list items as having seen a blank line
-            if (self.tip.type == .list_item and self.tip.is_empty_item) {
-                self.tip.seen_blank_after_item = true;
+            if (self.tip.type == .list_item and self.tip.blk().is_empty_item) {
+                self.tip.blk().seen_blank_after_item = true;
             }
 
             // Mark list items with trailing blanks
@@ -204,11 +217,11 @@ pub const BlockParser = struct {
                 // ancestors were already all marked by an earlier walk, so
                 // runs of blank lines stay linear in deeply nested input.
                 var ancestor = self.tip;
-                while (ancestor != self.root and !ancestor.trailing_blank_marked_up) {
+                while (ancestor != self.root and !ancestor.blk().trailing_blank_marked_up) {
                     if (ancestor.type == .list_item) {
-                        ancestor.has_trailing_blank = true;
+                        ancestor.blk().has_trailing_blank = true;
                     }
-                    ancestor.trailing_blank_marked_up = true;
+                    ancestor.blk().trailing_blank_marked_up = true;
                     ancestor = ancestor.parent orelse break;
                 }
             }
@@ -225,7 +238,7 @@ pub const BlockParser = struct {
         for (path, 0..) |container, i| {
             // Blank-ness is judged on what's left after the markers matched so far,
             // so e.g. a bare `>` line counts as blank inside a block quote.
-            if (utils.isBlankLine(line[current_offset..])) {
+            if (self.whitespaceEnd(line, current_offset) == line.len) {
                 // The rest of the line is blank, so no further container
                 // consumes anything: skip straight to the first one that
                 // rejects a blank line instead of visiting each of them.
@@ -239,12 +252,15 @@ pub const BlockParser = struct {
 
         // Calculate the actual column position where remaining content starts
         // This accounts for tabs in the consumed portion
-        var actual_column: usize = 0;
-        for (line[0..current_offset]) |ch| {
-            if (ch == '\t') {
-                actual_column += 4 - (actual_column % 4);
-            } else {
-                actual_column += 1;
+        var actual_column: usize = current_offset;
+        if (self.line_has_tab) {
+            actual_column = 0;
+            for (line[0..current_offset]) |ch| {
+                if (ch == '\t') {
+                    actual_column += 4 - (actual_column % 4);
+                } else {
+                    actual_column += 1;
+                }
             }
         }
 
@@ -480,26 +496,26 @@ pub const BlockParser = struct {
     fn clearTrailingBlanks(self: *BlockParser) void {
         var node = self.tip;
         while (node != self.root) : (node = node.parent.?) {
-            node.has_trailing_blank = false;
-            node.trailing_blank_marked_up = false;
+            node.blk().has_trailing_blank = false;
+            node.blk().trailing_blank_marked_up = false;
         }
     }
 
     /// Brings open_path in line with the current tip. Only the part of the
     /// path that changed since the last call is rewritten.
     fn syncOpenPath(self: *BlockParser) !void {
-        const depth = self.tip.depth;
+        const depth = self.tip.blk().depth;
         // Find the deepest ancestor-or-self of tip that is already on the path
         var node = self.tip;
         while (node != self.root) : (node = node.parent.?) {
-            if (node.depth <= self.open_path.items.len and self.open_path.items[node.depth - 1] == node) break;
+            if (node.blk().depth <= self.open_path.items.len and self.open_path.items[node.blk().depth - 1] == node) break;
         }
-        const keep = node.depth;
+        const keep = node.blk().depth;
         try self.open_path.resize(self.allocator, depth);
         // Fill in the new part of the path, from the tip upward
         node = self.tip;
-        while (node.depth > keep) : (node = node.parent.?) {
-            self.open_path.items[node.depth - 1] = node;
+        while (node.blk().depth > keep) : (node = node.parent.?) {
+            self.open_path.items[node.blk().depth - 1] = node;
         }
     }
 
@@ -510,23 +526,63 @@ pub const BlockParser = struct {
     /// only be the tip); everything else matches without consuming input.
     /// Returns the deepest matched container.
     fn matchBlankRest(self: *BlockParser, path: []const *Node) *Node {
-        const first_depth = path[0].depth;
+        const first_depth = path[0].blk().depth;
         const tip = path[path.len - 1];
 
         var first_fail: ?*Node = null;
-        if (tip.type == .list_item and tip.is_empty_item and tip.seen_blank_after_item) {
+        if (tip.type == .list_item and tip.blk().is_empty_item and tip.blk().seen_blank_after_item) {
             first_fail = tip;
         }
         // Shallowest block quote at or below path[0]
-        var bq = tip.nearest_block_quote;
+        var bq = tip.blk().nearest_block_quote;
         while (bq) |q| {
-            if (q.depth < first_depth) break;
+            if (q.blk().depth < first_depth) break;
             first_fail = q;
-            bq = q.parent.?.nearest_block_quote;
+            bq = q.parent.?.blk().nearest_block_quote;
         }
 
         const fail = first_fail orelse return tip;
         return fail.parent orelse self.root;
+    }
+
+    // End of the run of spaces and tabs starting at `offset` in `line` (the
+    // current line)
+    fn whitespaceEnd(self: *BlockParser, line: []const u8, offset: usize) usize {
+        if (!self.ws_valid or offset < self.ws_from or offset > self.ws_end) {
+            var i = offset;
+            var last_tab: ?usize = null;
+            if (!self.line_has_tab) {
+                // Only spaces: skip 16 at a time
+                const V = @Vector(16, u8);
+                const spaces: V = @splat(' ');
+                while (i + 16 <= line.len) {
+                    const chunk: V = line[i..][0..16].*;
+                    if (!@reduce(.And, chunk == spaces)) break;
+                    i += 16;
+                }
+            }
+            while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {
+                if (line[i] == '\t') last_tab = i;
+            }
+            self.ws_valid = true;
+            self.ws_from = offset;
+            self.ws_end = i;
+            self.ws_last_tab = last_tab;
+        }
+        return self.ws_end;
+    }
+
+    // Columns of indentation at `offset` in the current line, which is at
+    // logical column `column`
+    fn indentationAt(self: *BlockParser, line: []const u8, offset: usize, column: usize) usize {
+        const end = self.whitespaceEnd(line, offset);
+        if (self.ws_last_tab) |tab| {
+            if (tab >= offset) {
+                // Tabs ahead: their widths depend on the column
+                return utils.calculateIndentationFrom(line[offset..tab + 1], column) + (end - tab - 1);
+            }
+        }
+        return end - offset;
     }
 
     fn matchContainer(self: *BlockParser, container: *Node, line: []const u8, offset: *usize, column: *usize, is_blank: bool) !bool {
@@ -540,7 +596,7 @@ pub const BlockParser = struct {
                 const saved_column = column.*;
 
                 // Skip up to 3 spaces
-                const indent = utils.calculateIndentation(line[offset.*..]);
+                const indent = self.indentationAt(line, offset.*, 0);
                 const to_skip = @min(indent, 3);
                 const bytes_skipped = utils.skipSpaces(line[offset.*..], to_skip);
                 offset.* += bytes_skipped;
@@ -602,7 +658,7 @@ pub const BlockParser = struct {
             },
             .list_item => {
                 // Empty list items that have seen a blank line can't continue
-                if (container.is_empty_item and container.seen_blank_after_item) {
+                if (container.blk().is_empty_item and container.blk().seen_blank_after_item) {
                     return false;
                 }
 
@@ -612,16 +668,20 @@ pub const BlockParser = struct {
                 // Check if line is indented enough to be part of this list item
                 // The item's indent is relative to where the enclosing
                 // container's content starts, which is where we are now
-                const item_indent = container.indent;
-                const line_indent = utils.calculateIndentationFrom(line[offset.*..], column.*);
+                const item_indent = container.blk().indent;
+                const line_indent = self.indentationAt(line, offset.*, column.*);
 
                 if (line_indent >= item_indent) {
                     // Consume exactly the item's indentation, in columns. If
                     // that ends inside a tab, leave the tab byte in place: the
                     // logical column is then part way through it, and the rest
                     // of its width still counts as indentation.
-                    const skip_result = utils.skipWholeColumnsFrom(line[offset.*..], item_indent, column.*);
-                    offset.* += skip_result.bytes_consumed;
+                    // Without tabs, n columns are n bytes
+                    const tab_ahead = if (self.ws_last_tab) |tab| tab >= offset.* else false;
+                    offset.* += if (tab_ahead)
+                        utils.skipWholeColumnsFrom(line[offset.*..], item_indent, column.*).bytes_consumed
+                    else
+                        item_indent;
                     column.* += item_indent;
                     return true;
                 }
@@ -697,7 +757,7 @@ pub const BlockParser = struct {
             }
             // Mark list items with trailing blanks
             if (self.tip.type == .list_item) {
-                self.tip.has_trailing_blank = true;
+                self.tip.blk().has_trailing_blank = true;
             }
             // Blank lines within code blocks are handled elsewhere
             return;
@@ -787,7 +847,7 @@ pub const BlockParser = struct {
 
         // Create block quote
         const quote = try Node.create(self.arena_allocator, .block_quote);
-        quote.start_line = self.line_number;
+        quote.blk().start_line = self.line_number;
         self.tip.appendChild(quote);
         self.tip = quote;
 
@@ -876,8 +936,8 @@ pub const BlockParser = struct {
 
             // Create thematic break
             const hr = try Node.create(self.arena_allocator, .thematic_break);
-            hr.start_line = self.line_number;
-            hr.end_line = self.line_number;
+            hr.blk().start_line = self.line_number;
+            hr.blk().end_line = self.line_number;
             self.tip.appendChild(hr);
             return true;
         }
@@ -929,8 +989,8 @@ pub const BlockParser = struct {
         if (self.tip.type == .paragraph) {
             const level: u8 = if (ch == '=') 1 else 2;
             self.tip.type = .heading;
-            self.tip.heading_level = level;
-            self.tip.end_line = self.line_number;
+            self.tip.blk().heading_level = level;
+            self.tip.blk().end_line = self.line_number;
             self.tip = self.tip.parent.?;
             return true;
         }
@@ -996,16 +1056,14 @@ pub const BlockParser = struct {
 
         // Create heading
         const heading = try Node.create(self.arena_allocator, .heading);
-        heading.heading_level = @intCast(level);
-        heading.start_line = self.line_number;
-        heading.end_line = self.line_number;
+        heading.blk().heading_level = @intCast(level);
+        heading.blk().start_line = self.line_number;
+        heading.blk().end_line = self.line_number;
         self.tip.appendChild(heading);
 
-        // Add text content (inlines will be parsed later)
+        // Raw text content (inlines will be parsed later)
         if (text.len > 0) {
-            const text_node = try Node.create(self.arena_allocator, .text);
-            text_node.literal = try self.arena_allocator.dupe(u8, text);
-            heading.appendChild(text_node);
+            heading.literal = try self.arena_allocator.dupe(u8, text);
         }
 
         return true;
@@ -1014,11 +1072,11 @@ pub const BlockParser = struct {
     fn markParentListAsLooseIfNeeded(self: *BlockParser) void {
         // Check if we're adding a second block-level element to a list item
         // that already has content and had a trailing blank - this makes the list loose
-        if (self.tip.type == .list_item and self.tip.has_trailing_blank and self.tip.first_child != null) {
+        if (self.tip.type == .list_item and self.tip.blk().has_trailing_blank and self.tip.first_child != null) {
             // Find the parent list and mark it as loose
             if (self.tip.parent) |list| {
-                if (list.type == .list and list.list_data != null) {
-                    list.list_data.?.tight = false;
+                if (list.type == .list and list.blk().list_data != null) {
+                    list.blk().list_data.?.tight = false;
                 }
             }
         }
@@ -1030,25 +1088,15 @@ pub const BlockParser = struct {
             self.markParentListAsLooseIfNeeded();
 
             const para = try Node.create(self.arena_allocator, .paragraph);
-            para.start_line = self.line_number;
+            para.blk().start_line = self.line_number;
             self.tip.appendChild(para);
             self.tip = para;
-        } else {
-            // Add a softbreak between lines in the same paragraph
-            if (self.tip.first_child != null) {
-                const softbreak = try Node.create(self.arena_allocator, .softbreak);
-                self.tip.appendChild(softbreak);
-            }
         }
 
-        // Add line to paragraph
-        const text_node = try Node.create(self.arena_allocator, .text);
-        const content = utils.trimLeft(line); // Trim leading but preserve trailing spaces
-        text_node.literal = try self.arena_allocator.dupe(u8, content);
-        self.tip.appendChild(text_node);
-
-        // Update end line
-        self.tip.end_line = self.line_number;
+        // The paragraph's raw text is its lines joined with newlines; the
+        // inline parser turns it into child nodes
+        // (Trim leading but preserve trailing spaces)
+        try self.appendLiteralLine(self.tip, utils.trimLeft(line));
     }
 
     fn addToCodeBlock(self: *BlockParser, line: []const u8) !void {
@@ -1057,10 +1105,9 @@ pub const BlockParser = struct {
             self.markParentListAsLooseIfNeeded();
 
             const code = try Node.create(self.arena_allocator, .code_block);
-            code.start_line = self.line_number;
+            code.blk().start_line = self.line_number;
             self.tip.appendChild(code);
             self.tip = code;
-            code.literal = try self.arena_allocator.dupe(u8, "");
         }
 
         // Remove 4 spaces of indentation, accounting for column offset from container matching
@@ -1113,7 +1160,7 @@ pub const BlockParser = struct {
 
         // Create fenced code block
         const code = try Node.create(self.arena_allocator, .code_block);
-        code.start_line = self.line_number;
+        code.blk().start_line = self.line_number;
         code.literal = null; // Will be set when first line is added
 
         // Store info string (with backslash escapes and entities processed)
@@ -1121,9 +1168,9 @@ pub const BlockParser = struct {
         // This allows us to distinguish fenced from indented code blocks
         if (info.len > 0) {
             const processed_info = try self.processEscapesAndEntities(info);
-            code.code_info = processed_info;
+            code.blk().code_info = processed_info;
         } else {
-            code.code_info = "";
+            code.blk().code_info = "";
         }
 
         self.tip.appendChild(code);
@@ -1183,11 +1230,16 @@ pub const BlockParser = struct {
         if (self.literal_node != node) {
             try self.flushLiteral();
             self.literal_node = node;
+            // Continue any text the block already has
+            if (node.literal) |existing| {
+                try self.literal_buf.appendSlice(self.allocator, existing);
+                self.literal_lines = 1;
+            }
         }
         if (self.literal_lines > 0) try self.literal_buf.append(self.allocator, '\n');
         try self.literal_buf.appendSlice(self.allocator, line);
         self.literal_lines += 1;
-        node.end_line = self.line_number;
+        node.blk().end_line = self.line_number;
     }
 
     // Sets the literal of the block whose lines are being collected
@@ -1342,12 +1394,12 @@ pub const BlockParser = struct {
             // Check if previous item (last child) had trailing blanks
             var previous_item_had_trailing_blank = false;
             if (self.tip.last_child) |last_item| {
-                if (last_item.type == .list_item and last_item.has_trailing_blank) {
+                if (last_item.type == .list_item and last_item.blk().has_trailing_blank) {
                     previous_item_had_trailing_blank = true;
                 }
             }
 
-            const list_data = self.tip.list_data orelse return error.MissingListData;
+            const list_data = self.tip.blk().list_data orelse return error.MissingListData;
             const matches = if (marker_type == .bullet)
                 list_data.type == .bullet and list_data.bullet_char == bullet_char
             else
@@ -1358,15 +1410,15 @@ pub const BlockParser = struct {
                 list_node = self.tip;
                 // If we saw a blank line before this item, make the list loose
                 if (self.blank_line_before_next_item or previous_item_had_trailing_blank) {
-                    list_node.list_data.?.tight = false;
+                    list_node.blk().list_data.?.tight = false;
                     self.blank_line_before_next_item = false;
                 }
             } else {
                 // Different list type, close and create new
                 self.tip = self.tip.parent.?;
                 list_node = try Node.create(self.arena_allocator, .list);
-                list_node.start_line = self.line_number;
-                list_node.list_data = ListData{
+                list_node.blk().start_line = self.line_number;
+                list_node.blk().list_data = ListData{
                     .type = marker_type,
                     .tight = true,
                     .bullet_char = bullet_char,
@@ -1380,8 +1432,8 @@ pub const BlockParser = struct {
         } else {
             // Create new list
             list_node = try Node.create(self.arena_allocator, .list);
-            list_node.start_line = self.line_number;
-            list_node.list_data = ListData{
+            list_node.blk().start_line = self.line_number;
+            list_node.blk().list_data = ListData{
                 .type = marker_type,
                 .tight = true,
                 .bullet_char = bullet_char,
@@ -1395,9 +1447,9 @@ pub const BlockParser = struct {
 
         // Create list item with proper indent
         const item = try Node.create(self.arena_allocator, .list_item);
-        item.start_line = self.line_number;
-        item.indent = content_indent;
-        item.is_empty_item = (content.len == 0); // Mark as empty if no content on first line
+        item.blk().start_line = self.line_number;
+        item.blk().indent = content_indent;
+        item.blk().is_empty_item = (content.len == 0); // Mark as empty if no content on first line
         list_node.appendChild(item);
         self.tip = item;
 
@@ -1438,7 +1490,7 @@ pub const BlockParser = struct {
 
         // Create HTML block - use original line to preserve indentation
         const html_block = try Node.create(self.arena_allocator, .html_block);
-        html_block.start_line = self.line_number;
+        html_block.blk().start_line = self.line_number;
         self.tip.appendChild(html_block);
         try self.appendLiteralLine(html_block, original_line);
         self.tip = html_block;
@@ -2333,26 +2385,16 @@ pub const BlockParser = struct {
             // Create a paragraph if we don't have one
             if (self.tip.type != .paragraph) {
                 const para = try Node.create(self.arena_allocator, .paragraph);
-                para.start_line = self.line_number;
+                para.blk().start_line = self.line_number;
                 self.tip.appendChild(para);
                 self.tip = para;
             }
 
-            // Add each consumed line as text nodes (like addTextToParagraph does)
-            for (partial.consumed_lines.items, 0..) |line, i| {
-                // Add softbreak between lines (except before first line)
-                if (i > 0 or self.tip.first_child != null) {
-                    const softbreak = try Node.create(self.arena_allocator, .softbreak);
-                    self.tip.appendChild(softbreak);
-                }
-
-                // Add text node
-                const text_node = try Node.create(self.arena_allocator, .text);
-                text_node.literal = try self.arena_allocator.dupe(u8, line);
-                self.tip.appendChild(text_node);
+            // Add the consumed lines as paragraph text (like addTextToParagraph does)
+            for (partial.consumed_lines.items) |line| {
+                try self.appendLiteralLine(self.tip, line);
             }
-
-            self.tip.end_line = self.line_number;
+            self.tip.blk().end_line = self.line_number;
         }
 
         partial.accumulated.deinit(self.allocator);
@@ -2424,7 +2466,7 @@ pub const BlockParser = struct {
         // We can distinguish them: fenced code blocks have code_info set, indented don't
         var it = root.descendants();
         while (it.next()) |node| {
-            if (node.type == .code_block and node.code_info == null) {
+            if (node.type == .code_block and node.blk().code_info == null) {
                 if (node.literal) |lit| {
                     // Strip everything after the last non-newline character
                     const last_content = if (std.mem.lastIndexOfNone(u8, lit, "\n")) |i| i + 1 else 0;

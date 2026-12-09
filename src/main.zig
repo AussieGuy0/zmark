@@ -41,11 +41,9 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    // Read input from stdin
-    var read_buffer: [4096]u8 = undefined;
-    var stdin_reader = std.Io.File.stdin().readerStreaming(io, &read_buffer);
-    const input = try stdin_reader.interface.allocRemaining(allocator, .unlimited);
-    defer allocator.free(input);
+    var input_list = try readInput(allocator, io);
+    defer input_list.deinit(allocator);
+    const input = input_list.items;
 
     // Parse markdown
     var parser = try Parser.initWithOptions(allocator, .{ .smart = smart_mode });
@@ -53,21 +51,49 @@ pub fn main(init: std.process.Init) !void {
 
     const ast = try parser.parse(input);
 
-    const output = switch (format) {
-        .html => blk: {
+    // Stream the output rather than building it all in memory
+    var write_buffer: [1 << 16]u8 = undefined;
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &write_buffer);
+    const out = &stdout_writer.interface;
+    switch (format) {
+        .html => {
             var renderer = try HtmlRenderer.initWithOptions(allocator, .{ .unsafe = unsafe_mode });
             defer renderer.deinit();
-            break :blk try renderer.render(ast);
+            try renderer.renderToWriter(ast, out);
         },
-        .commonmark => blk: {
+        .commonmark => {
             var renderer = CommonMarkRenderer.init(allocator, .{ .smart = smart_mode });
             defer renderer.deinit();
-            break :blk try renderer.render(ast);
+            try renderer.renderToWriter(ast, out);
         },
-    };
-    defer allocator.free(output);
+    }
+    try out.flush();
+}
 
-    try std.Io.File.stdout().writeStreamingAll(io, output);
+// Reads all of stdin. When it's a file, the buffer is sized up front so
+// it's neither grown by copying nor left larger than needed.
+fn readInput(allocator: std.mem.Allocator, io: std.Io) !std.ArrayList(u8) {
+    const stdin = std.Io.File.stdin();
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    const size_hint: usize = if (stdin.stat(io)) |st|
+        (if (st.kind == .file) @intCast(st.size) else 0)
+    else |_|
+        0;
+    // One byte spare, so reading a file of the expected size reaches its
+    // end without growing the buffer
+    try list.ensureTotalCapacityPrecise(allocator, size_hint + 1);
+    while (true) {
+        if (list.unusedCapacitySlice().len == 0) {
+            try list.ensureUnusedCapacity(allocator, @max(1 << 16, list.items.len));
+        }
+        const n = stdin.readStreaming(io, &.{list.unusedCapacitySlice()}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        list.items.len += n;
+    }
+    return list;
 }
 
 fn fail(io: std.Io, msg: []const u8) !noreturn {

@@ -50,32 +50,12 @@ pub const InlineParser = struct {
     }
 
     fn parseInlineContent(self: *InlineParser, block_node: *Node) !void {
-        // Collect all text content from the block
-        var text_buffer = try std.ArrayList(u8).initCapacity(self.allocator, 256);
-        defer text_buffer.deinit(self.allocator);
-
-        var child = block_node.first_child;
-        while (child) |c| {
-            if (c.type == .text) {
-                if (c.literal) |lit| {
-                    try text_buffer.appendSlice(self.allocator, lit);
-                }
-            } else if (c.type == .softbreak) {
-                try text_buffer.append(self.allocator, '\n');
-            }
-            child = c.next;
-        }
-
-        if (text_buffer.items.len == 0) return;
-
-        // Remove all existing children
-        while (block_node.first_child) |c| {
-            c.unlink();
-        }
-
-        // Parse the text content as inlines. Nodes keep slices of the text,
-        // so it needs to live as long as the tree.
-        const text = try self.arena_allocator.dupe(u8, text_buffer.items);
+        // The block parser leaves a paragraph's or heading's raw text (its
+        // lines joined with newlines) in its literal. It's arena-owned and
+        // the inline nodes slice it.
+        const text = block_node.literal orelse return;
+        block_node.literal = null;
+        if (text.len == 0) return;
         try self.parseInlines(block_node, text);
     }
 
@@ -556,8 +536,8 @@ pub const InlineParser = struct {
         const start = s.pos;
         if (try self.parseAutolink(s.text, start)) |result| {
             const link_node = try Node.create(self.arena_allocator, .link);
-            link_node.link_url = result.url;
-            link_node.link_title = null;
+            link_node.lnk().url = result.url;
+            link_node.lnk().title = null;
 
             // For email autolinks, display just the email (without "mailto:")
             const text_node = try Node.create(self.arena_allocator, .text);
@@ -776,8 +756,8 @@ pub const InlineParser = struct {
         try self.flushText(s, close_pos);
 
         const link_node = try Node.create(self.arena_allocator, if (opener.image) .image else .link);
-        link_node.link_url = url;
-        link_node.link_title = title;
+        link_node.lnk().url = url;
+        link_node.lnk().title = title;
 
         // Everything after the opener becomes the link text
         var child = opener.node.next;

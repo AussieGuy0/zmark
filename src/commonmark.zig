@@ -21,6 +21,8 @@ pub const CommonMarkRenderer = struct {
     allocator: std.mem.Allocator,
     options: Options,
     out: std.ArrayList(u8) = .empty,
+    // Where renderToWriter sends output as it goes
+    sink: ?*std.Io.Writer = null,
     // What every line inside the current containers starts with: `> ` for
     // block quotes and spaces for list item content
     prefix: std.ArrayList(u8) = .empty,
@@ -51,6 +53,35 @@ pub const CommonMarkRenderer = struct {
 
     /// Renders the document and returns the text, owned by the caller.
     pub fn render(self: *CommonMarkRenderer, root: *Node) ![]u8 {
+        try self.renderTree(root);
+        return self.out.toOwnedSlice(self.allocator);
+    }
+
+    /// Renders to `writer` as it goes, without holding the whole output in
+    /// memory. Doesn't flush `writer`.
+    pub fn renderToWriter(self: *CommonMarkRenderer, root: *Node, writer: *std.Io.Writer) !void {
+        self.sink = writer;
+        defer self.sink = null;
+        try self.renderTree(root);
+        try writer.writeAll(self.out.items);
+        self.out.clearRetainingCapacity();
+    }
+
+    // Output before the last few bytes is final (later writes only look
+    // back at the end of the line so far), so it can go to the sink
+    const keep_tail = 16;
+    const flush_threshold = 1 << 16;
+
+    fn maybeFlush(self: *CommonMarkRenderer) !void {
+        const sink = self.sink orelse return;
+        const len = self.out.items.len;
+        if (len < flush_threshold) return;
+        try sink.writeAll(self.out.items[0 .. len - keep_tail]);
+        std.mem.copyForwards(u8, self.out.items[0..keep_tail], self.out.items[len - keep_tail ..]);
+        self.out.shrinkRetainingCapacity(keep_tail);
+    }
+
+    fn renderTree(self: *CommonMarkRenderer, root: *Node) !void {
         // Iterative walk, so deeply nested documents can't overflow the stack
         var node = root;
         var entering = true;
@@ -69,6 +100,8 @@ pub const CommonMarkRenderer = struct {
                 try self.exit(node);
             }
 
+            try self.maybeFlush();
+
             if (node == root) break;
             if (node.next) |next| {
                 node = next;
@@ -82,7 +115,6 @@ pub const CommonMarkRenderer = struct {
         if (self.out.items.len > 0 and self.out.items[self.out.items.len - 1] != '\n') {
             try self.out.append(self.allocator, '\n');
         }
-        return self.out.toOwnedSlice(self.allocator);
     }
 
     // ---- Output primitives ----
@@ -133,7 +165,7 @@ pub const CommonMarkRenderer = struct {
 
     fn isTightList(list: ?*Node) bool {
         const l = list orelse return false;
-        return l.type == .list and l.list_data != null and l.list_data.?.tight;
+        return l.type == .list and l.blk().list_data != null and l.blk().list_data.?.tight;
     }
 
     // Separates a block from the block before it: a blank line, except
@@ -151,7 +183,7 @@ pub const CommonMarkRenderer = struct {
 
     // List item marker, e.g. `-` or `12.`
     fn listMarker(node: *Node, buf: []u8) ![]const u8 {
-        const data = node.parent.?.list_data.?;
+        const data = node.parent.?.blk().list_data.?;
         if (data.type == .bullet) {
             buf[0] = data.bullet_char;
             return buf[0..1];
@@ -197,7 +229,7 @@ pub const CommonMarkRenderer = struct {
     }
 
     fn codeBlock(self: *CommonMarkRenderer, node: *Node) !void {
-        const info = node.code_info orelse "";
+        const info = node.blk().code_info orelse "";
         // The lines joined with newlines, or null if there are none
         const code = node.literal orelse "";
 
@@ -267,7 +299,7 @@ pub const CommonMarkRenderer = struct {
                 try self.separate(node);
                 if (!spansLines(node)) {
                     var hashes: [6]u8 = @splat('#');
-                    try self.markup(hashes[0..node.heading_level]);
+                    try self.markup(hashes[0..node.blk().heading_level]);
                     if (node.first_child != null) {
                         try self.out.append(self.allocator, ' ');
                         self.at_content_start = true;
@@ -330,7 +362,7 @@ pub const CommonMarkRenderer = struct {
                 if (spansLines(node)) {
                     // Setext underline
                     try self.newline();
-                    try self.markup(if (node.heading_level == 1) "===" else "---");
+                    try self.markup(if (node.blk().heading_level == 1) "===" else "---");
                 }
             },
             .emph => {
@@ -443,8 +475,8 @@ pub const CommonMarkRenderer = struct {
     }
 
     fn linkDestination(self: *CommonMarkRenderer, node: *Node) !void {
-        const url = node.link_url orelse "";
-        const title = node.link_title orelse "";
+        const url = node.lnk().url orelse "";
+        const title = node.lnk().title orelse "";
         try self.markup("](");
 
         var pointy = url.len == 0;
@@ -491,8 +523,8 @@ pub const CommonMarkRenderer = struct {
     // autolink: no title, and its only child is text equal to its URL
     // (or to an email address with `mailto:` in front)
     fn autolinkText(node: *Node) ?[]const u8 {
-        if (node.link_title) |t| if (t.len > 0) return null;
-        const url = node.link_url orelse return null;
+        if (node.lnk().title) |t| if (t.len > 0) return null;
+        const url = node.lnk().url orelse return null;
         const child = node.first_child orelse return null;
         if (child.type != .text or child.next != null) return null;
         const text = child.literal orelse return null;

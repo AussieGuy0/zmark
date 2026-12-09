@@ -14,6 +14,8 @@ pub const HtmlRenderer = struct {
     allocator: std.mem.Allocator,
     buffer: std.ArrayList(u8),
     options: Options,
+    // Where renderToWriter sends output whenever the buffer fills up
+    sink: ?*std.Io.Writer = null,
 
     /// A renderer with default (safe) options.
     pub fn init(allocator: std.mem.Allocator) !HtmlRenderer {
@@ -37,6 +39,23 @@ pub const HtmlRenderer = struct {
         return self.buffer.toOwnedSlice(self.allocator);
     }
 
+    /// Renders to `writer` as it goes, without holding the whole output in
+    /// memory. Doesn't flush `writer`.
+    pub fn renderToWriter(self: *HtmlRenderer, root: *Node, writer: *std.Io.Writer) !void {
+        self.sink = writer;
+        defer self.sink = null;
+        try self.renderTree(root);
+        try self.flushSink();
+    }
+
+    fn flushSink(self: *HtmlRenderer) !void {
+        const sink = self.sink orelse return;
+        try sink.writeAll(self.buffer.items);
+        self.buffer.clearRetainingCapacity();
+    }
+
+    const flush_threshold = 1 << 16;
+
     /// Walks the tree iteratively (no recursion) so that deeply nested
     /// documents can't overflow the stack.
     fn renderTree(self: *HtmlRenderer, root: *Node) !void {
@@ -54,6 +73,8 @@ pub const HtmlRenderer = struct {
             } else {
                 try self.exitNode(node);
             }
+
+            if (self.sink != null and self.buffer.items.len >= flush_threshold) try self.flushSink();
 
             if (node == root) break;
             if (node.next) |n| {
@@ -81,7 +102,7 @@ pub const HtmlRenderer = struct {
         const parent = node.parent;
         const in_tight_item = if (parent) |p|
             p.type == .list_item and
-                if (p.parent) |list| list.type == .list and list.list_data != null and list.list_data.?.tight else false
+                if (p.parent) |list| list.type == .list and list.blk().list_data != null and list.blk().list_data.?.tight else false
         else
             false;
 
@@ -121,7 +142,7 @@ pub const HtmlRenderer = struct {
                 },
             },
             .heading => {
-                try self.buffer.print(self.allocator, "<h{d}>", .{node.heading_level});
+                try self.buffer.print(self.allocator, "<h{d}>", .{node.blk().heading_level});
                 return true;
             },
             .text => {
@@ -134,7 +155,7 @@ pub const HtmlRenderer = struct {
             },
             .code_block => {
                 try self.buffer.appendSlice(self.allocator, "<pre><code");
-                if (node.code_info) |info| {
+                if (node.blk().code_info) |info| {
                     if (info.len > 0) {
                         // Extract first word for language class
                         var lang = info;
@@ -173,7 +194,7 @@ pub const HtmlRenderer = struct {
                 return true;
             },
             .list => {
-                const list_data = node.list_data orelse return error.MissingListData;
+                const list_data = node.blk().list_data orelse return error.MissingListData;
                 if (list_data.type == .ordered) {
                     if (list_data.start != 1) {
                         try self.buffer.print(self.allocator, "<ol start=\"{d}\">\n", .{list_data.start});
@@ -199,11 +220,11 @@ pub const HtmlRenderer = struct {
             },
             .link => {
                 try self.buffer.appendSlice(self.allocator, "<a href=\"");
-                if (node.link_url) |url| {
+                if (node.lnk().url) |url| {
                     try self.writeUrl(url);
                 }
                 try self.buffer.appendSlice(self.allocator, "\"");
-                if (node.link_title) |title| {
+                if (node.lnk().title) |title| {
                     try self.buffer.appendSlice(self.allocator, " title=\"");
                     try self.escapeHtml(title);
                     try self.buffer.appendSlice(self.allocator, "\"");
@@ -213,14 +234,14 @@ pub const HtmlRenderer = struct {
             },
             .image => {
                 try self.buffer.appendSlice(self.allocator, "<img src=\"");
-                if (node.link_url) |url| {
+                if (node.lnk().url) |url| {
                     try self.writeUrl(url);
                 }
                 try self.buffer.appendSlice(self.allocator, "\" alt=\"");
                 // Render alt text from children (as plain text, not HTML)
                 try self.renderAltText(node);
                 try self.buffer.appendSlice(self.allocator, "\"");
-                if (node.link_title) |title| {
+                if (node.lnk().title) |title| {
                     try self.buffer.appendSlice(self.allocator, " title=\"");
                     try self.escapeHtml(title);
                     try self.buffer.appendSlice(self.allocator, "\"");
@@ -270,10 +291,10 @@ pub const HtmlRenderer = struct {
                 .tight => try self.buffer.appendSlice(self.allocator, "\n"),
                 .normal => try self.buffer.appendSlice(self.allocator, "</p>\n"),
             },
-            .heading => try self.buffer.print(self.allocator, "</h{d}>\n", .{node.heading_level}),
+            .heading => try self.buffer.print(self.allocator, "</h{d}>\n", .{node.blk().heading_level}),
             .block_quote => try self.buffer.appendSlice(self.allocator, "</blockquote>\n"),
             .list => {
-                const list_data = node.list_data orelse return error.MissingListData;
+                const list_data = node.blk().list_data orelse return error.MissingListData;
                 try self.buffer.appendSlice(self.allocator, if (list_data.type == .ordered) "</ol>\n" else "</ul>\n");
             },
             .list_item => try self.buffer.appendSlice(self.allocator, "</li>\n"),
@@ -394,7 +415,7 @@ test "safe mode omits raw HTML and dangerous links" {
     inline_html.literal = "<b>";
     para.appendChild(inline_html);
     const link = try Node.create(a, .link);
-    link.link_url = "javascript:alert(1)";
+    link.lnk().url = "javascript:alert(1)";
     para.appendChild(link);
     const text = try Node.create(a, .text);
     text.literal = "x";
