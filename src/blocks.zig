@@ -2402,7 +2402,7 @@ pub const BlockParser = struct {
             // Process HTML entities
             if (text[i] == '&') {
                 if (entities.decodeEntity(text, i)) |decoded| {
-                    try result.appendSlice(self.allocator, decoded.str);
+                    try result.appendSlice(self.allocator, decoded.str());
                     i += decoded.len;
                     continue;
                 }

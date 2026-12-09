@@ -87,13 +87,15 @@ pub const HtmlRenderer = struct {
 
         if (in_tight_item and node.prev == null and node.next == null) return .bare;
 
-        // Check if paragraph is empty (only whitespace text nodes and breaks)
+        // Check if paragraph is empty (only empty text nodes and breaks).
+        // Whitespace counts as content: it can only get here from character
+        // references like &Tab;, since paragraphs are trimmed otherwise.
         var has_content = false;
         var child_check = node.first_child;
         while (child_check) |c| : (child_check = c.next) {
             if (c.type == .text) {
                 if (c.literal) |lit| {
-                    if (std.mem.indexOfNone(u8, lit, " \t\n\r") != null) has_content = true;
+                    if (lit.len > 0) has_content = true;
                 }
             } else if (c.type != .softbreak and c.type != .linebreak) {
                 has_content = true;

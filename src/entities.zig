@@ -1,220 +1,117 @@
+//! HTML entity and numeric character reference decoding.
+
 const std = @import("std");
+const table = @import("entities_table.zig");
 
-// Decode an HTML entity starting at the given position
-// Returns the decoded character(s) and the length of the entity
-// Note: for numeric entities, this returns a static buffer that should be copied if needed
-pub fn decodeEntity(text: []const u8, pos: usize) ?struct { str: []const u8, len: usize } {
-    if (pos >= text.len or text[pos] != '&') return null;
+/// A decoded character reference.
+pub const Decoded = struct {
+    /// Length of the reference in the source, from `&` to `;` inclusive
+    len: usize,
+    /// Replacement text for a named reference
+    named: ?[]const u8 = null,
+    /// Replacement text for a numeric reference, as UTF-8
+    buf: [4]u8 = undefined,
+    buf_len: u3 = 0,
 
-    var i = pos + 1;
-    if (i >= text.len) return null;
-
-    // Check for numeric entity
-    if (text[i] == '#') {
-        i += 1;
-        if (i >= text.len) return null;
-
-        var is_hex = false;
-        if (text[i] == 'x' or text[i] == 'X') {
-            is_hex = true;
-            i += 1;
-        }
-
-        if (i >= text.len) return null;
-
-        // Parse the number
-        var value: u32 = 0;
-        const base: u32 = if (is_hex) 16 else 10;
-        const start = i;
-        while (i < text.len) : (i += 1) {
-            const ch = text[i];
-            if (ch == ';') {
-                // Valid end of entity
-                if (i == start) return null; // Empty number
-
-                const result_len = i + 1 - pos;
-
-                // Replace invalid codepoints with U+FFFD (replacement character)
-                const codepoint = if (value == 0 or // NUL character
-                                     value > 0x10FFFF or // Outside Unicode range
-                                     (value >= 0xD800 and value <= 0xDFFF)) // Surrogate range
-                    0xFFFD
-                else
-                    value;
-
-                // Use a static buffer for numeric entity results
-                const static = struct {
-                    var buf: [4]u8 = undefined;
-                };
-
-                const utf8_len = std.unicode.utf8Encode(@intCast(codepoint), &static.buf) catch return null;
-                return .{ .str = static.buf[0..utf8_len], .len = result_len };
-            }
-
-            const digit: u32 = if (is_hex) switch (ch) {
-                '0'...'9' => ch - '0',
-                'a'...'f' => ch - 'a' + 10,
-                'A'...'F' => ch - 'A' + 10,
-                else => return null,
-            } else switch (ch) {
-                '0'...'9' => ch - '0',
-                else => return null,
-            };
-
-            value = value * base + digit;
-            if (value > 0x10FFFF) return null; // Invalid Unicode codepoint
-        }
-
-        return null; // No closing semicolon
+    /// The replacement text. Only valid while this value is.
+    pub fn str(self: *const Decoded) []const u8 {
+        return self.named orelse self.buf[0..self.buf_len];
     }
+};
 
-    // Check for named entity
+/// Decodes the character reference starting with the `&` at `pos`, if any:
+/// an HTML5 named reference like `&amp;`, or a numeric one like `&#35;`
+/// or `&#x23;`.
+pub fn decodeEntity(text: []const u8, pos: usize) ?Decoded {
+    if (pos + 1 >= text.len or text[pos] != '&') return null;
+    if (text[pos + 1] == '#') return decodeNumeric(text, pos);
+    return decodeNamed(text, pos);
+}
+
+fn decodeNumeric(text: []const u8, pos: usize) ?Decoded {
+    var i = pos + 2;
+    const is_hex = i < text.len and (text[i] == 'x' or text[i] == 'X');
+    if (is_hex) i += 1;
+
+    // 1-7 decimal or 1-6 hexadecimal digits
+    const max_digits: usize = if (is_hex) 6 else 7;
     const start = i;
-    while (i < text.len and i < start + 32) : (i += 1) {
-        const ch = text[i];
-        if (ch == ';') {
-            const name = text[start..i];
-            if (getNamedEntity(name)) |replacement| {
-                const result_len = i + 1 - pos;
-                return .{ .str = replacement, .len = result_len };
-            }
-            return null;
-        }
-        if (!isAlphanumeric(ch)) {
-            return null;
+    var value: u32 = 0;
+    while (i < text.len and i - start < max_digits) : (i += 1) {
+        const digit = std.fmt.charToDigit(text[i], if (is_hex) 16 else 10) catch break;
+        value = value * (if (is_hex) @as(u32, 16) else 10) + digit;
+    }
+    if (i == start or i >= text.len or text[i] != ';') return null;
+
+    // NUL, surrogates and values beyond Unicode become U+FFFD
+    const cp: u21 = if (value == 0 or value > 0x10FFFF or (value >= 0xD800 and value <= 0xDFFF))
+        0xFFFD
+    else
+        @intCast(value);
+
+    var result = Decoded{ .len = i + 1 - pos };
+    result.buf_len = @intCast(std.unicode.utf8Encode(cp, &result.buf) catch unreachable);
+    return result;
+}
+
+fn decodeNamed(text: []const u8, pos: usize) ?Decoded {
+    const start = pos + 1;
+    // Names are ASCII alphanumerics; the longest is 31 characters
+    var i = start;
+    while (i < text.len and i - start <= 32 and std.ascii.isAlphanumeric(text[i])) : (i += 1) {}
+    if (i == start or i >= text.len or text[i] != ';') return null;
+
+    const value = lookupNamed(text[start..i]) orelse return null;
+    return .{ .len = i + 1 - pos, .named = value };
+}
+
+/// The replacement text for an HTML5 entity name (without `&` and `;`).
+pub fn lookupNamed(name: []const u8) ?[]const u8 {
+    const entries = &table.entities;
+    var lo: usize = 0;
+    var hi: usize = entries.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (std.mem.order(u8, entries[mid].name, name)) {
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+            .eq => return entries[mid].value,
         }
     }
-
     return null;
 }
 
-fn isAlphanumeric(ch: u8) bool {
-    return (ch >= 'a' and ch <= 'z') or
-           (ch >= 'A' and ch <= 'Z') or
-           (ch >= '0' and ch <= '9');
+fn expectDecoded(input: []const u8, expected: ?[]const u8) !void {
+    const got = decodeEntity(input, 0);
+    if (expected) |e| {
+        try std.testing.expect(got != null);
+        try std.testing.expectEqualStrings(e, got.?.str());
+        try std.testing.expectEqual(input.len, got.?.len);
+    } else {
+        try std.testing.expect(got == null);
+    }
 }
 
-// Common HTML5 named entities
-fn getNamedEntity(name: []const u8) ?[]const u8 {
-    // This is a minimal set - CommonMark spec requires supporting all HTML5 named entities
-    // For a complete implementation, this would need to include all 2000+ HTML5 entities
+test "named references" {
+    try expectDecoded("&amp;", "&");
+    try expectDecoded("&nbsp;", "\u{A0}");
+    try expectDecoded("&CounterClockwiseContourIntegral;", "∳");
+    try expectDecoded("&ngE;", "≧̸");
+    try expectDecoded("&amp", null);
+    try expectDecoded("&nosuchentity;", null);
+    try expectDecoded("&;", null);
+}
 
-    const Entity = struct { name: []const u8, value: []const u8 };
-    const entities = [_]Entity{
-        .{ .name = "quot", .value = "\"" },
-        .{ .name = "amp", .value = "&" },
-        .{ .name = "apos", .value = "'" },
-        .{ .name = "lt", .value = "<" },
-        .{ .name = "gt", .value = ">" },
-        .{ .name = "nbsp", .value = "\u{00A0}" },
-        .{ .name = "iexcl", .value = "¡" },
-        .{ .name = "cent", .value = "¢" },
-        .{ .name = "pound", .value = "£" },
-        .{ .name = "curren", .value = "¤" },
-        .{ .name = "yen", .value = "¥" },
-        .{ .name = "brvbar", .value = "¦" },
-        .{ .name = "sect", .value = "§" },
-        .{ .name = "uml", .value = "¨" },
-        .{ .name = "copy", .value = "©" },
-        .{ .name = "ordf", .value = "ª" },
-        .{ .name = "laquo", .value = "«" },
-        .{ .name = "not", .value = "¬" },
-        .{ .name = "shy", .value = "\u{00AD}" },
-        .{ .name = "reg", .value = "®" },
-        .{ .name = "macr", .value = "¯" },
-        .{ .name = "deg", .value = "°" },
-        .{ .name = "plusmn", .value = "±" },
-        .{ .name = "sup2", .value = "²" },
-        .{ .name = "sup3", .value = "³" },
-        .{ .name = "acute", .value = "´" },
-        .{ .name = "micro", .value = "µ" },
-        .{ .name = "para", .value = "¶" },
-        .{ .name = "middot", .value = "·" },
-        .{ .name = "cedil", .value = "¸" },
-        .{ .name = "sup1", .value = "¹" },
-        .{ .name = "ordm", .value = "º" },
-        .{ .name = "raquo", .value = "»" },
-        .{ .name = "frac14", .value = "¼" },
-        .{ .name = "frac12", .value = "½" },
-        .{ .name = "frac34", .value = "¾" },
-        .{ .name = "iquest", .value = "¿" },
-        .{ .name = "Agrave", .value = "À" },
-        .{ .name = "Aacute", .value = "Á" },
-        .{ .name = "Acirc", .value = "Â" },
-        .{ .name = "Atilde", .value = "Ã" },
-        .{ .name = "Auml", .value = "Ä" },
-        .{ .name = "Aring", .value = "Å" },
-        .{ .name = "AElig", .value = "Æ" },
-        .{ .name = "Ccedil", .value = "Ç" },
-        .{ .name = "Egrave", .value = "È" },
-        .{ .name = "Eacute", .value = "É" },
-        .{ .name = "Ecirc", .value = "Ê" },
-        .{ .name = "Euml", .value = "Ë" },
-        .{ .name = "Igrave", .value = "Ì" },
-        .{ .name = "Iacute", .value = "Í" },
-        .{ .name = "Icirc", .value = "Î" },
-        .{ .name = "Iuml", .value = "Ï" },
-        .{ .name = "ETH", .value = "Ð" },
-        .{ .name = "Ntilde", .value = "Ñ" },
-        .{ .name = "Ograve", .value = "Ò" },
-        .{ .name = "Oacute", .value = "Ó" },
-        .{ .name = "Ocirc", .value = "Ô" },
-        .{ .name = "Otilde", .value = "Õ" },
-        .{ .name = "Ouml", .value = "Ö" },
-        .{ .name = "times", .value = "×" },
-        .{ .name = "Oslash", .value = "Ø" },
-        .{ .name = "Ugrave", .value = "Ù" },
-        .{ .name = "Uacute", .value = "Ú" },
-        .{ .name = "Ucirc", .value = "Û" },
-        .{ .name = "Uuml", .value = "Ü" },
-        .{ .name = "Yacute", .value = "Ý" },
-        .{ .name = "THORN", .value = "Þ" },
-        .{ .name = "szlig", .value = "ß" },
-        .{ .name = "agrave", .value = "à" },
-        .{ .name = "aacute", .value = "á" },
-        .{ .name = "acirc", .value = "â" },
-        .{ .name = "atilde", .value = "ã" },
-        .{ .name = "auml", .value = "ä" },
-        .{ .name = "aring", .value = "å" },
-        .{ .name = "aelig", .value = "æ" },
-        .{ .name = "ccedil", .value = "ç" },
-        .{ .name = "egrave", .value = "è" },
-        .{ .name = "eacute", .value = "é" },
-        .{ .name = "ecirc", .value = "ê" },
-        .{ .name = "euml", .value = "ë" },
-        .{ .name = "igrave", .value = "ì" },
-        .{ .name = "iacute", .value = "í" },
-        .{ .name = "icirc", .value = "î" },
-        .{ .name = "iuml", .value = "ï" },
-        .{ .name = "eth", .value = "ð" },
-        .{ .name = "ntilde", .value = "ñ" },
-        .{ .name = "ograve", .value = "ò" },
-        .{ .name = "oacute", .value = "ó" },
-        .{ .name = "ocirc", .value = "ô" },
-        .{ .name = "otilde", .value = "õ" },
-        .{ .name = "ouml", .value = "ö" },
-        .{ .name = "divide", .value = "÷" },
-        .{ .name = "oslash", .value = "ø" },
-        .{ .name = "ugrave", .value = "ù" },
-        .{ .name = "uacute", .value = "ú" },
-        .{ .name = "ucirc", .value = "û" },
-        .{ .name = "uuml", .value = "ü" },
-        .{ .name = "yacute", .value = "ý" },
-        .{ .name = "thorn", .value = "þ" },
-        .{ .name = "yuml", .value = "ÿ" },
-        // Additional entities from CommonMark tests
-        .{ .name = "Dcaron", .value = "Ď" },
-        .{ .name = "HilbertSpace", .value = "ℋ" },
-        .{ .name = "DifferentialD", .value = "ⅆ" },
-        .{ .name = "ClockwiseContourIntegral", .value = "∲" },
-        .{ .name = "ngE", .value = "≧̸" },
-    };
-
-    for (entities) |entity| {
-        if (std.mem.eql(u8, name, entity.name)) {
-            return entity.value;
-        }
-    }
-
-    return null;
+test "numeric references" {
+    try expectDecoded("&#35;", "#");
+    try expectDecoded("&#x22;", "\"");
+    try expectDecoded("&#XD06;", "ആ");
+    try expectDecoded("&#0;", "\u{FFFD}");
+    try expectDecoded("&#xD800;", "\u{FFFD}");
+    try expectDecoded("&#1114112;", "\u{FFFD}"); // 7 digits, beyond Unicode
+    try expectDecoded("&#87654321;", null); // more than 7 digits
+    try expectDecoded("&#x1234567;", null); // more than 6 hex digits
+    try expectDecoded("&#;", null);
+    try expectDecoded("&#x;", null);
+    try expectDecoded("&#35", null);
 }

@@ -88,6 +88,16 @@ zig build run < input.md > output.html
 zig build test
 ```
 
+cmark's Python test scripts in `tests/` can also be run against the CLI:
+
+```bash
+zig build -Doptimize=ReleaseFast
+cd tests
+python3 spec_tests.py --spec spec.txt --program ../zig-out/bin/zmark
+python3 entity_tests.py --program ../zig-out/bin/zmark
+python3 pathological_tests.py --program ../zig-out/bin/zmark
+```
+
 ## Project Structure
 
 ```

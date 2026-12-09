@@ -10,8 +10,15 @@ import html
 from cmark import CMark
 
 def get_entities():
+    inc = os.path.join(os.path.dirname(__file__), '..', 'src', 'entities.inc')
+    if not os.path.exists(inc):
+        # Not in a cmark checkout: use the HTML5 entity list that Python
+        # ships (the WHATWG list that entities.inc is generated from).
+        from html.entities import html5
+        return sorted((name[:-1], value) for name, value in html5.items()
+                      if name.endswith(';'))
     regex = r'^{\(unsigned char\*\)"([^"]+)", \{([^}]+)\}'
-    with open(os.path.join(os.path.dirname(__file__), '..', 'src', 'entities.inc')) as f:
+    with open(inc) as f:
         code = f.read()
     entities = []
     for entity, utf8 in re.findall(regex, code, re.MULTILINE):

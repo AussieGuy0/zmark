@@ -517,8 +517,8 @@ pub const InlineParser = struct {
         if (entities.decodeEntity(s.text, s.pos)) |result| {
             const start = s.pos;
             try self.flushText(s, start);
-            // result.str may point at a shared static buffer, so copy it
-            try self.addTextNode(s.parent, try self.arena_allocator.dupe(u8, result.str));
+            // The text of a numeric reference lives in `result`, so copy it
+            try self.addTextNode(s.parent, try self.arena_allocator.dupe(u8, result.str()));
             s.pos = start + result.len;
             s.text_start = s.pos;
         } else {
@@ -1319,7 +1319,7 @@ pub const InlineParser = struct {
             // Process HTML entities
             if (text[i] == '&') {
                 if (entities.decodeEntity(text, i)) |decoded| {
-                    try result.appendSlice(self.allocator, decoded.str);
+                    try result.appendSlice(self.allocator, decoded.str());
                     i += decoded.len;
                     continue;
                 }
