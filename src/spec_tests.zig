@@ -270,10 +270,11 @@ fn runSpecFile(path: []const u8, title: []const u8) !void {
         passed += 1;
     }
 
-    std.debug.print("\n=== {s} ===\n", .{title});
-    std.debug.print("Passed: {d}, Failed: {d}, Total: {d}\n", .{ passed, failed, total });
-
+    // Stay silent on success: anything written to stderr makes `zig build`
+    // report the test run as a "failed command".
     if (failed > 0) {
+        std.debug.print("\n=== {s} ===\n", .{title});
+        std.debug.print("Passed: {d}, Failed: {d}, Total: {d}\n", .{ passed, failed, total });
         return error.SomeTestsFailed;
     }
 }
