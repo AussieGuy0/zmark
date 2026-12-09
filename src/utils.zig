@@ -5,11 +5,11 @@ pub fn trim(s: []const u8) []const u8 {
 }
 
 pub fn trimLeft(s: []const u8) []const u8 {
-    return std.mem.trimLeft(u8, s, &std.ascii.whitespace);
+    return std.mem.trimStart(u8, s, &std.ascii.whitespace);
 }
 
 pub fn trimRight(s: []const u8) []const u8 {
-    return std.mem.trimRight(u8, s, &std.ascii.whitespace);
+    return std.mem.trimEnd(u8, s, &std.ascii.whitespace);
 }
 
 pub fn startsWith(haystack: []const u8, needle: []const u8) bool {

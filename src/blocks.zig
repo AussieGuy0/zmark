@@ -73,7 +73,7 @@ pub const BlockParser = struct {
             // Important: don't allocate a backing buffer here.
             // `parse()` assigns `self.lines = splitLines(...)`, and we don't want to leak
             // an initial buffer by overwriting it without deinit.
-            .lines = .{},
+            .lines = .empty,
             .line_number = 0,
             .column = 0,
             .tip = root,
@@ -94,7 +94,7 @@ pub const BlockParser = struct {
             .pending_content = null,
             .content_base_column = 0,
             .line_is_refdef = false,
-            .open_path = .{},
+            .open_path = .empty,
             .thematic_break_kill_addr = 0,
             .thematic_break_kill_line = 0,
         };

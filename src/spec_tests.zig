@@ -254,7 +254,7 @@ fn runSpecFile(path: []const u8, title: []const u8) !void {
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    const spec_txt = std.fs.cwd().readFileAlloc(arena_alloc, path, 1024 * 1024) catch |err| {
+    const spec_txt = std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, arena_alloc, .limited(1024 * 1024)) catch |err| {
         std.debug.print("Failed to read {s}: {}\n", .{ path, err });
         return err;
     };
@@ -293,7 +293,7 @@ test "spec test iterator works" {
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    const spec_txt = try std.fs.cwd().readFileAlloc(arena_alloc, "tests/spec.txt", 1024 * 1024);
+    const spec_txt = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/spec.txt", arena_alloc, .limited(1024 * 1024));
 
     var iter = TestIterator.init(arena_alloc, spec_txt);
 

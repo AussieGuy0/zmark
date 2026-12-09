@@ -121,7 +121,7 @@ pub const HtmlRenderer = struct {
                 },
             },
             .heading => {
-                try self.buffer.writer(self.allocator).print("<h{d}>", .{node.heading_level});
+                try self.buffer.print(self.allocator, "<h{d}>", .{node.heading_level});
                 return true;
             },
             .text => {
@@ -177,7 +177,7 @@ pub const HtmlRenderer = struct {
                 const list_data = node.list_data orelse return error.MissingListData;
                 if (list_data.type == .ordered) {
                     if (list_data.start != 1) {
-                        try self.buffer.writer(self.allocator).print("<ol start=\"{d}\">\n", .{list_data.start});
+                        try self.buffer.print(self.allocator, "<ol start=\"{d}\">\n", .{list_data.start});
                     } else {
                         try self.buffer.appendSlice(self.allocator, "<ol>\n");
                     }
@@ -271,7 +271,7 @@ pub const HtmlRenderer = struct {
                 .tight => try self.buffer.appendSlice(self.allocator, "\n"),
                 .normal => try self.buffer.appendSlice(self.allocator, "</p>\n"),
             },
-            .heading => try self.buffer.writer(self.allocator).print("</h{d}>\n", .{node.heading_level}),
+            .heading => try self.buffer.print(self.allocator, "</h{d}>\n", .{node.heading_level}),
             .block_quote => try self.buffer.appendSlice(self.allocator, "</blockquote>\n"),
             .list => {
                 const list_data = node.list_data orelse return error.MissingListData;

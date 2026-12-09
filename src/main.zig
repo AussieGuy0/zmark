@@ -1,22 +1,15 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const Parser = @import("parser.zig").Parser;
 const HtmlRenderer = @import("html.zig").HtmlRenderer;
 
-pub fn main() !void {
-    // Leak-checking allocator in safe builds; a fast one otherwise (the
-    // debug allocator maps and unmaps pages constantly on large inputs)
-    var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
-    const allocator, const is_debug = switch (builtin.mode) {
-        .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
-        .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },
-    };
-    defer if (is_debug) {
-        _ = debug_allocator.deinit();
-    };
+pub fn main(init: std.process.Init) !void {
+    // `init.gpa` leak-checks in Debug/ReleaseSafe and is a fast
+    // general-purpose allocator otherwise.
+    const allocator = init.gpa;
+    const io = init.io;
 
     // Parse command line arguments
-    var args = try std.process.argsWithAllocator(allocator);
+    var args = init.minimal.args.iterate();
     defer args.deinit();
 
     _ = args.skip(); // Skip program name
@@ -26,26 +19,18 @@ pub fn main() !void {
         if (std.mem.eql(u8, arg, "--unsafe")) {
             unsafe_mode = true;
         } else if (std.mem.eql(u8, arg, "--help")) {
-            try printHelp();
+            try printHelp(io);
             return;
         } else if (std.mem.eql(u8, arg, "--version")) {
-            try printVersion();
+            try printVersion(io);
             return;
         }
     }
 
     // Read input from stdin
-    var input_list = try std.ArrayList(u8).initCapacity(allocator, 4096);
-    defer input_list.deinit(allocator);
-
-    var buffer: [4096]u8 = undefined;
-    while (true) {
-        const n = try std.posix.read(std.posix.STDIN_FILENO, &buffer);
-        if (n == 0) break;
-        try input_list.appendSlice(allocator, buffer[0..n]);
-    }
-
-    const input = try input_list.toOwnedSlice(allocator);
+    var read_buffer: [4096]u8 = undefined;
+    var stdin_reader = std.Io.File.stdin().readerStreaming(io, &read_buffer);
+    const input = try stdin_reader.interface.allocRemaining(allocator, .unlimited);
     defer allocator.free(input);
 
     // Parse markdown
@@ -62,10 +47,10 @@ pub fn main() !void {
     defer allocator.free(html);
 
     // Write output to stdout
-    _ = try std.posix.write(std.posix.STDOUT_FILENO, html);
+    try std.Io.File.stdout().writeStreamingAll(io, html);
 }
 
-fn printHelp() !void {
+fn printHelp(io: std.Io) !void {
     const msg =
         \\zmark - CommonMark parser in Zig
         \\
@@ -80,9 +65,9 @@ fn printHelp() !void {
         \\Reads markdown from stdin and writes HTML to stdout.
         \\
     ;
-    _ = try std.posix.write(std.posix.STDOUT_FILENO, msg);
+    try std.Io.File.stdout().writeStreamingAll(io, msg);
 }
 
-fn printVersion() !void {
-    _ = try std.posix.write(std.posix.STDOUT_FILENO, "zmark 0.1.0\n");
+fn printVersion(io: std.Io) !void {
+    try std.Io.File.stdout().writeStreamingAll(io, "zmark 0.1.0\n");
 }

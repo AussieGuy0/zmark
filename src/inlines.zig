@@ -23,7 +23,7 @@ pub const InlineParser = struct {
         // Collect the text-containing blocks first (iteratively, so deep
         // nesting can't overflow the stack), then parse their inlines.
         // Parsing replaces their children, so it can't be done mid-walk.
-        var blocks: std.ArrayList(*Node) = .{};
+        var blocks: std.ArrayList(*Node) = .empty;
         defer blocks.deinit(self.allocator);
 
         var it = root.descendants();
@@ -117,7 +117,7 @@ pub const InlineParser = struct {
         // Start of literal text not yet emitted as a text node
         text_start: usize = 0,
         delim_top: ?*Delimiter = null,
-        brackets: std.ArrayList(Bracket) = .{},
+        brackets: std.ArrayList(Bracket) = .empty,
         bracket_seq: usize = 0,
         // Brackets with seq <= this are inactive (a link formed after them)
         last_link_seq: usize = 0,
