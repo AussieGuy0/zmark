@@ -243,7 +243,7 @@ fn runTest(allocator: std.mem.Allocator, tc: TestCase) !void {
     }
 }
 
-test "CommonMark spec compliance" {
+fn runSpecFile(path: []const u8, title: []const u8) !void {
     const allocator = std.testing.allocator;
 
     var passed: usize = 0;
@@ -254,8 +254,8 @@ test "CommonMark spec compliance" {
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    const spec_txt = std.fs.cwd().readFileAlloc(arena_alloc, "tests/spec.txt", 1024 * 1024) catch |err| {
-        std.debug.print("Failed to read tests/spec.txt: {}\n", .{err});
+    const spec_txt = std.fs.cwd().readFileAlloc(arena_alloc, path, 1024 * 1024) catch |err| {
+        std.debug.print("Failed to read {s}: {}\n", .{ path, err });
         return err;
     };
 
@@ -263,7 +263,6 @@ test "CommonMark spec compliance" {
 
     while (try iter.next()) |tc| {
         total += 1;
-
         runTest(arena_alloc, tc) catch {
             failed += 1;
             continue;
@@ -271,12 +270,20 @@ test "CommonMark spec compliance" {
         passed += 1;
     }
 
-    std.debug.print("\n=== CommonMark Spec Test Results ===\n", .{});
+    std.debug.print("\n=== {s} ===\n", .{title});
     std.debug.print("Passed: {d}, Failed: {d}, Total: {d}\n", .{ passed, failed, total });
 
     if (failed > 0) {
         return error.SomeTestsFailed;
     }
+}
+
+test "CommonMark spec compliance" {
+    try runSpecFile("tests/spec.txt", "CommonMark Spec Test Results");
+}
+
+test "cmark regression tests" {
+    try runSpecFile("tests/regression.txt", "cmark Regression Test Results");
 }
 
 test "spec test iterator works" {

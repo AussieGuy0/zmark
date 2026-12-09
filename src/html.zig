@@ -147,7 +147,12 @@ pub const HtmlRenderer = struct {
                             lang = info[0..space_idx];
                         }
 
-                        try self.buffer.appendSlice(self.allocator, " class=\"language-");
+                        // The class is language-<info>, unless the info string
+                        // already starts with language- (as cmark does)
+                        try self.buffer.appendSlice(self.allocator, " class=\"");
+                        if (!std.mem.startsWith(u8, lang, "language-")) {
+                            try self.buffer.appendSlice(self.allocator, "language-");
+                        }
                         try self.escapeHtml(lang);
                         try self.buffer.appendSlice(self.allocator, "\"");
                     }

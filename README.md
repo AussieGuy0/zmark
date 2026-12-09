@@ -84,7 +84,7 @@ zig build run < input.md > output.html
 ### Running Tests
 
 ```bash
-# Run all tests (including CommonMark spec tests)
+# Run all tests (including the CommonMark spec and cmark regression tests)
 zig build test
 ```
 

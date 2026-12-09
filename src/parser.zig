@@ -38,11 +38,14 @@ pub const Parser = struct {
         var block_parser = try BlockParser.init(self.allocator, arena_allocator, self.root);
         defer block_parser.deinit();
 
+        // A UTF-8 byte order mark at the start isn't content
+        const unmarked = if (std.mem.startsWith(u8, input, "\u{FEFF}")) input[3..] else input;
+
         // Spec 2.3: U+0000 must be replaced with U+FFFD.
-        const source = if (std.mem.indexOfScalar(u8, input, 0) == null)
-            input
+        const source = if (std.mem.indexOfScalar(u8, unmarked, 0) == null)
+            unmarked
         else
-            try std.mem.replaceOwned(u8, arena_allocator, input, "\x00", "\u{FFFD}");
+            try std.mem.replaceOwned(u8, arena_allocator, unmarked, "\x00", "\u{FFFD}");
 
         try block_parser.parse(source);
 

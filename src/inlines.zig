@@ -3,6 +3,7 @@ const Node = @import("node.zig").Node;
 const NodeType = @import("node.zig").NodeType;
 const RefDef = @import("node.zig").RefDef;
 const entities = @import("entities.zig");
+const casefold = @import("casefold.zig");
 const scanner = @import("scanner.zig");
 
 pub const InlineParser = struct {
@@ -786,6 +787,8 @@ pub const InlineParser = struct {
             const title_start = p + 1;
             var q = title_start;
             while (q < text.len and text[q] != closing) {
+                // A parenthesized title can't contain an unescaped `(`
+                if (closing == ')' and text[q] == '(') return null;
                 if (text[q] == '\\' and q + 1 < text.len) q += 1;
                 q += 1;
             }
@@ -1130,7 +1133,7 @@ pub const InlineParser = struct {
         }
 
         // Declaration: <!
-        if (ch == '!' and i + 1 < text.len and isUppercaseAlpha(text[i + 1])) {
+        if (ch == '!' and i + 1 < text.len and isAlpha(text[i + 1])) {
             i += 1;
             // Find closing >
             if (memo.no_decl_end) return null;
@@ -1270,158 +1273,12 @@ pub const InlineParser = struct {
         return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z');
     }
 
-    fn isUppercaseAlpha(ch: u8) bool {
-        return ch >= 'A' and ch <= 'Z';
-    }
-
     fn isAlphaNumeric(ch: u8) bool {
         return isAlpha(ch) or (ch >= '0' and ch <= '9');
     }
 
     fn normalizeRefLabel(self: *InlineParser, label: []const u8) ![]u8 {
-        var result = try std.ArrayList(u8).initCapacity(self.allocator, label.len);
-        errdefer result.deinit(self.allocator);
-
-        var in_whitespace = false;
-        var i: usize = 0;
-        while (i < label.len) {
-            const ch = label[i];
-
-            // According to CommonMark spec, backslash escapes are NOT processed during label normalization
-            // Only case-folding, whitespace collapsing, and trimming are performed
-
-            if (ch == ' ' or ch == '\t' or ch == '\n') {
-                if (!in_whitespace) {
-                    try result.append(self.allocator, ' ');
-                    in_whitespace = true;
-                }
-                i += 1;
-            } else if (ch < 128) {
-                // ASCII character - simple case folding
-                try result.append(self.allocator, std.ascii.toLower(ch));
-                in_whitespace = false;
-                i += 1;
-            } else {
-                // Multi-byte UTF-8 character - handle Unicode case-folding
-                // Handle special cases that expand when case-folded
-
-                // Check for Latin Capital Letter Sharp S (U+1E9E: ẞ) - case-folds to "ss"
-                // UTF-8 encoding: 0xE1 0xBA 0x9E
-                if (i + 2 < label.len and label[i] == 0xE1 and label[i+1] == 0xBA and label[i+2] == 0x9E) {
-                    try result.append(self.allocator, 's');
-                    try result.append(self.allocator, 's');
-                    in_whitespace = false;
-                    i += 3;
-                    continue;
-                }
-
-                // Check for Latin Small Letter Sharp S (U+00DF: ß) - case-folds to "ss"
-                // UTF-8 encoding: 0xC3 0x9F
-                if (i + 1 < label.len and label[i] == 0xC3 and label[i+1] == 0x9F) {
-                    try result.append(self.allocator, 's');
-                    try result.append(self.allocator, 's');
-                    in_whitespace = false;
-                    i += 2;
-                    continue;
-                }
-
-                // For other multi-byte characters, decode and apply case-folding
-                const bytes_len = std.unicode.utf8ByteSequenceLength(ch) catch {
-                    // Invalid UTF-8, just copy the byte
-                    try result.append(self.allocator, ch);
-                    in_whitespace = false;
-                    i += 1;
-                    continue;
-                };
-
-                if (i + bytes_len > label.len) {
-                    // Incomplete UTF-8 sequence, just copy the byte
-                    try result.append(self.allocator, ch);
-                    in_whitespace = false;
-                    i += 1;
-                    continue;
-                }
-
-                const codepoint = std.unicode.utf8Decode(label[i..i+bytes_len]) catch {
-                    // Invalid UTF-8, just copy the bytes
-                    try result.appendSlice(self.allocator, label[i..i+bytes_len]);
-                    in_whitespace = false;
-                    i += bytes_len;
-                    continue;
-                };
-
-                // Simple Unicode case-folding: convert to uppercase then to lowercase
-                // This handles most cases correctly
-                const upper = unicodeToUpper(codepoint);
-                const lower = unicodeToLower(upper);
-
-                // Encode back to UTF-8
-                var utf8_buf: [4]u8 = undefined;
-                const utf8_len = std.unicode.utf8Encode(lower, &utf8_buf) catch {
-                    // If encoding fails, use original bytes
-                    try result.appendSlice(self.allocator, label[i..i+bytes_len]);
-                    in_whitespace = false;
-                    i += bytes_len;
-                    continue;
-                };
-                try result.appendSlice(self.allocator, utf8_buf[0..utf8_len]);
-                in_whitespace = false;
-                i += bytes_len;
-            }
-        }
-
-        // Trim
-        var s = result.items;
-        var start: usize = 0;
-        while (start < s.len and s[start] == ' ') {
-            start += 1;
-        }
-        var end: usize = s.len;
-        while (end > start and s[end - 1] == ' ') {
-            end -= 1;
-        }
-
-        if (start > 0 or end < s.len) {
-            const trimmed = try self.allocator.dupe(u8, s[start..end]);
-            result.deinit(self.allocator);
-            return trimmed;
-        }
-
-        return result.toOwnedSlice(self.allocator);
-    }
-
-    // Simple Unicode uppercase conversion (handles common cases)
-    fn unicodeToUpper(codepoint: u21) u21 {
-        // ASCII range
-        if (codepoint >= 'a' and codepoint <= 'z') {
-            return codepoint - 32;
-        }
-        // Latin-1 Supplement (common accented characters)
-        if (codepoint >= 0xE0 and codepoint <= 0xFE and codepoint != 0xF7) {
-            return codepoint - 32;
-        }
-        // Greek lowercase to uppercase (U+03B1-U+03C9 -> U+0391-U+03A9)
-        if (codepoint >= 0x03B1 and codepoint <= 0x03C9) {
-            return codepoint - 0x20;
-        }
-        return codepoint;
-    }
-
-    // Simple Unicode lowercase conversion (handles common cases)
-    fn unicodeToLower(codepoint: u21) u21 {
-        // ASCII range
-        if (codepoint >= 'A' and codepoint <= 'Z') {
-            return codepoint + 32;
-        }
-        // Latin-1 Supplement (common accented characters)
-        if (codepoint >= 0xC0 and codepoint <= 0xDE and codepoint != 0xD7) {
-            return codepoint + 32;
-        }
-        // Greek uppercase to lowercase (U+0391-U+03A9 -> U+03B1-U+03C9)
-        if (codepoint >= 0x0391 and codepoint <= 0x03A9) {
-            return codepoint + 0x20;
-        }
-        return codepoint;
+        return casefold.normalizeLabel(self.allocator, label);
     }
 
     fn processEscapes(self: *InlineParser, text: []const u8) ![]const u8 {
