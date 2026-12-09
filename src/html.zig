@@ -2,14 +2,29 @@ const std = @import("std");
 const Node = @import("node.zig").Node;
 const NodeType = @import("node.zig").NodeType;
 
+pub const Options = struct {
+    /// Render raw HTML and potentially dangerous links (`javascript:`,
+    /// `vbscript:`, `file:` and non-image `data:` URLs) as written. By
+    /// default raw HTML is replaced with a comment and dangerous URLs are
+    /// dropped, as cmark does, so untrusted input can't inject script.
+    unsafe: bool = false,
+};
+
 pub const HtmlRenderer = struct {
     allocator: std.mem.Allocator,
     buffer: std.ArrayList(u8),
+    options: Options,
 
+    /// A renderer with default (safe) options.
     pub fn init(allocator: std.mem.Allocator) !HtmlRenderer {
+        return initWithOptions(allocator, .{});
+    }
+
+    pub fn initWithOptions(allocator: std.mem.Allocator, options: Options) !HtmlRenderer {
         return HtmlRenderer{
             .allocator = allocator,
             .buffer = try std.ArrayList(u8).initCapacity(allocator, 4096),
+            .options = options,
         };
     }
 
@@ -179,7 +194,7 @@ pub const HtmlRenderer = struct {
             .link => {
                 try self.buffer.appendSlice(self.allocator, "<a href=\"");
                 if (node.link_url) |url| {
-                    try self.encodeUrl(url);
+                    try self.writeUrl(url);
                 }
                 try self.buffer.appendSlice(self.allocator, "\"");
                 if (node.link_title) |title| {
@@ -193,7 +208,7 @@ pub const HtmlRenderer = struct {
             .image => {
                 try self.buffer.appendSlice(self.allocator, "<img src=\"");
                 if (node.link_url) |url| {
-                    try self.encodeUrl(url);
+                    try self.writeUrl(url);
                 }
                 try self.buffer.appendSlice(self.allocator, "\" alt=\"");
                 // Render alt text from children (as plain text, not HTML)
@@ -220,14 +235,20 @@ pub const HtmlRenderer = struct {
                 try self.buffer.appendSlice(self.allocator, "\n");
             },
             .html_block => {
-                if (node.literal) |lit| {
-                    try self.buffer.appendSlice(self.allocator, lit);
+                if (!self.options.unsafe) {
+                    try self.buffer.appendSlice(self.allocator, raw_html_omitted ++ "\n");
+                } else {
+                    if (node.literal) |lit| {
+                        try self.buffer.appendSlice(self.allocator, lit);
+                    }
+                    // HTML blocks should end with a newline
+                    try self.buffer.append(self.allocator, '\n');
                 }
-                // HTML blocks should end with a newline
-                try self.buffer.append(self.allocator, '\n');
             },
             .html_inline => {
-                if (node.literal) |lit| {
+                if (!self.options.unsafe) {
+                    try self.buffer.appendSlice(self.allocator, raw_html_omitted);
+                } else if (node.literal) |lit| {
                     try self.buffer.appendSlice(self.allocator, lit);
                 }
             },
@@ -255,6 +276,13 @@ pub const HtmlRenderer = struct {
             .link => try self.buffer.appendSlice(self.allocator, "</a>"),
             else => {},
         }
+    }
+
+    const raw_html_omitted = "<!-- raw HTML omitted -->";
+
+    fn writeUrl(self: *HtmlRenderer, url: []const u8) !void {
+        if (!self.options.unsafe and isDangerousUrl(url)) return;
+        try self.encodeUrl(url);
     }
 
     fn escapeHtml(self: *HtmlRenderer, s: []const u8) !void {
@@ -309,6 +337,77 @@ pub const HtmlRenderer = struct {
         }
     }
 };
+
+/// Whether a URL uses a scheme that can run script or reach local files:
+/// `javascript:`, `vbscript:`, `file:`, or `data:` other than PNG, GIF,
+/// JPEG and WebP images (the same rule as cmark).
+pub fn isDangerousUrl(url: []const u8) bool {
+    if (std.ascii.startsWithIgnoreCase(url, "data:")) {
+        const rest = url["data:".len..];
+        for ([_][]const u8{ "image/png", "image/gif", "image/jpeg", "image/webp" }) |safe| {
+            if (std.ascii.startsWithIgnoreCase(rest, safe)) return false;
+        }
+        return true;
+    }
+    for ([_][]const u8{ "javascript:", "vbscript:", "file:" }) |scheme| {
+        if (std.ascii.startsWithIgnoreCase(url, scheme)) return true;
+    }
+    return false;
+}
+
+test "dangerous URLs" {
+    try std.testing.expect(isDangerousUrl("javascript:alert(1)"));
+    try std.testing.expect(isDangerousUrl("JaVaScRiPt:alert(1)"));
+    try std.testing.expect(isDangerousUrl("vbscript:x"));
+    try std.testing.expect(isDangerousUrl("file:///etc/passwd"));
+    try std.testing.expect(isDangerousUrl("data:text/html,<script>"));
+    try std.testing.expect(!isDangerousUrl("data:image/png;base64,AAAA"));
+    try std.testing.expect(!isDangerousUrl("https://example.com"));
+    try std.testing.expect(!isDangerousUrl("/javascript:x"));
+}
+
+fn renderWith(options: Options, root: *Node) ![]u8 {
+    var renderer = try HtmlRenderer.initWithOptions(std.testing.allocator, options);
+    defer renderer.deinit();
+    return renderer.render(root);
+}
+
+test "safe mode omits raw HTML and dangerous links" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const root = try Node.create(a, .document);
+    const block = try Node.create(a, .html_block);
+    block.literal = "<script>x</script>";
+    root.appendChild(block);
+    const para = try Node.create(a, .paragraph);
+    root.appendChild(para);
+    const inline_html = try Node.create(a, .html_inline);
+    inline_html.literal = "<b>";
+    para.appendChild(inline_html);
+    const link = try Node.create(a, .link);
+    link.link_url = "javascript:alert(1)";
+    para.appendChild(link);
+    const text = try Node.create(a, .text);
+    text.literal = "x";
+    link.appendChild(text);
+
+    const safe = try renderWith(.{}, root);
+    defer allocator.free(safe);
+    try std.testing.expectEqualStrings(
+        "<!-- raw HTML omitted -->\n<p><!-- raw HTML omitted --><a href=\"\">x</a></p>\n",
+        safe,
+    );
+
+    const unsafe = try renderWith(.{ .unsafe = true }, root);
+    defer allocator.free(unsafe);
+    try std.testing.expectEqualStrings(
+        "<script>x</script>\n<p><b><a href=\"javascript:alert(1)\">x</a></p>\n",
+        unsafe,
+    );
+}
 
 test "html renderer basic" {
     const allocator = std.testing.allocator;

@@ -221,7 +221,8 @@ fn runTest(allocator: std.mem.Allocator, tc: TestCase) !void {
 
     const root = try parser.parse(tc.markdown);
 
-    var renderer = try HtmlRenderer.init(allocator);
+    // The spec's expected output includes raw HTML
+    var renderer = try HtmlRenderer.initWithOptions(allocator, .{ .unsafe = true });
     defer renderer.deinit();
 
     const actual_html = try renderer.render(root);
@@ -306,7 +307,8 @@ fn expectHtml(markdown: []const u8, expected: []const u8) !void {
     defer parser.deinit();
     const ast = try parser.parse(markdown);
 
-    var renderer = try HtmlRenderer.init(allocator);
+    // The spec's expected output includes raw HTML
+    var renderer = try HtmlRenderer.initWithOptions(allocator, .{ .unsafe = true });
     defer renderer.deinit();
     const html = try renderer.render(ast);
     defer allocator.free(html);

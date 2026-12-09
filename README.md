@@ -57,14 +57,28 @@ pub fn main() !void {
 }
 ```
 
+#### Raw HTML and unsafe links
+
+Like cmark, the renderer is safe by default: raw HTML is replaced with
+`<!-- raw HTML omitted -->`, and links and images with `javascript:`,
+`vbscript:`, `file:` or non-image `data:` URLs get an empty URL. This makes it
+suitable for untrusted input. To render everything as written:
+
+```zig
+var renderer = try zmark.html.HtmlRenderer.initWithOptions(allocator, .{ .unsafe = true });
+```
+
 ### As a CLI tool
 
 ```bash
 # Read from stdin, write to stdout
 ./zig-out/bin/zmark < input.md > output.html
 
+# Pass raw HTML and unsafe links through as written
+./zig-out/bin/zmark --unsafe < input.md > output.html
+
 # Or use zig build run
-zig build run -- input.md > output.html
+zig build run < input.md > output.html
 ```
 
 ### Running Tests

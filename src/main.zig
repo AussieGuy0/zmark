@@ -55,7 +55,7 @@ pub fn main() !void {
     const ast = try parser.parse(input);
 
     // Render HTML
-    var renderer = try HtmlRenderer.init(allocator);
+    var renderer = try HtmlRenderer.initWithOptions(allocator, .{ .unsafe = unsafe_mode });
     defer renderer.deinit();
 
     const html = try renderer.render(ast);
@@ -63,11 +63,6 @@ pub fn main() !void {
 
     // Write output to stdout
     _ = try std.posix.write(std.posix.STDOUT_FILENO, html);
-
-    // Track unsafe mode for future use
-    if (unsafe_mode) {
-        // Will be used when HTML blocks are implemented
-    }
 }
 
 fn printHelp() !void {
@@ -79,7 +74,8 @@ fn printHelp() !void {
         \\Options:
         \\  --help     Show this help message
         \\  --version  Show version information
-        \\  --unsafe   Enable raw HTML passthrough
+        \\  --unsafe   Render raw HTML and dangerous links (javascript: etc.)
+        \\             as written. By default they are omitted.
         \\
         \\Reads markdown from stdin and writes HTML to stdout.
         \\
