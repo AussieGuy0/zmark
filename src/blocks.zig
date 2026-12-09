@@ -40,6 +40,10 @@ pub const BlockParser = struct {
     // parseBlockQuote / parseListItem and consumed by processLineContent's
     // loop, so deeply nested containers don't recurse.
     pending_content: ?[]const u8,
+    // Open containers from just below the root down to the tip, kept in sync
+    // with `tip` incrementally (see syncOpenPath). open_path[d - 1] is the
+    // open node at depth d.
+    open_path: std.ArrayList(*Node),
 
     const PartialRefDef = struct {
         label: []const u8,
@@ -79,12 +83,14 @@ pub const BlockParser = struct {
             .is_lazy_continuation = false,
             .blank_line_before_next_item = false,
             .pending_content = null,
+            .open_path = .{},
         };
     }
 
     pub fn deinit(self: *BlockParser) void {
         // Free the lines array
         self.lines.deinit(self.allocator);
+        self.open_path.deinit(self.allocator);
         // Free the reference map
         self.refmap.deinit();
         // Free partial refdef if present
@@ -173,41 +179,39 @@ pub const BlockParser = struct {
             // But NOT if we're in a fenced code block (those blanks don't count)
             if (!self.in_fenced_code) {
                 // Walk up the tree and mark ALL ancestor list items
-                // This handles nested lists correctly
+                // This handles nested lists correctly. Stop at a node whose
+                // ancestors were already all marked by an earlier walk, so
+                // runs of blank lines stay linear in deeply nested input.
                 var ancestor = self.tip;
-                while (ancestor != self.root) {
+                while (ancestor != self.root and !ancestor.trailing_blank_marked_up) {
                     if (ancestor.type == .list_item) {
                         ancestor.has_trailing_blank = true;
                     }
+                    ancestor.trailing_blank_marked_up = true;
                     ancestor = ancestor.parent orelse break;
                 }
             }
         }
 
-        // Match existing containers (block quotes, list items)
-        // Build a path from root to tip
-        var path = try std.ArrayList(*Node).initCapacity(self.allocator, 10);
-        defer path.deinit(self.allocator);
+        // Match existing containers (block quotes, list items), root to tip
+        try self.syncOpenPath();
+        const path = self.open_path.items;
 
-        var node = self.tip;
-        while (node != self.root) {
-            try path.append(self.allocator, node);
-            node = node.parent.?;
-        }
-
-        // Reverse to get root-to-tip order
-        std.mem.reverse(*Node, path.items);
-
-        // Try to match each container on the path
         var current_offset: usize = 0;
         var current_column: usize = 0;
         var matched_container = self.root;
 
-        for (path.items) |container| {
+        for (path, 0..) |container, i| {
             // Blank-ness is judged on what's left after the markers matched so far,
             // so e.g. a bare `>` line counts as blank inside a block quote.
-            const rest_blank = utils.isBlankLine(line[current_offset..]);
-            const matched = try self.matchContainer(container, line, &current_offset, &current_column, rest_blank);
+            if (utils.isBlankLine(line[current_offset..])) {
+                // The rest of the line is blank, so no further container
+                // consumes anything: skip straight to the first one that
+                // rejects a blank line instead of visiting each of them.
+                matched_container = self.matchBlankRest(path[i..]);
+                break;
+            }
+            const matched = try self.matchContainer(container, line, &current_offset, &current_column, false);
             if (!matched) break;
             matched_container = container;
         }
@@ -306,16 +310,8 @@ pub const BlockParser = struct {
         // Check indentation of remaining content
         const indent = utils.calculateIndentation(remaining);
 
-        // Determine if we're in a list item (walk up the tree)
-        var in_list_item = false;
-        var check_node = self.tip;
-        while (check_node != self.root) {
-            if (check_node.type == .list_item) {
-                in_list_item = true;
-                break;
-            }
-            check_node = check_node.parent.?;
-        }
+        // Determine if we're in a list item
+        const in_list_item = self.tip.in_list_item;
 
         // Track how much indentation we're going to strip
         const indent_to_strip = if (!in_list_item) @min(indent, 3) else 0;
@@ -464,6 +460,50 @@ pub const BlockParser = struct {
         }
 
         return false;
+    }
+
+    /// Brings open_path in line with the current tip. Only the part of the
+    /// path that changed since the last call is rewritten.
+    fn syncOpenPath(self: *BlockParser) !void {
+        const depth = self.tip.depth;
+        // Find the deepest ancestor-or-self of tip that is already on the path
+        var node = self.tip;
+        while (node != self.root) : (node = node.parent.?) {
+            if (node.depth <= self.open_path.items.len and self.open_path.items[node.depth - 1] == node) break;
+        }
+        const keep = node.depth;
+        try self.open_path.resize(self.allocator, depth);
+        // Fill in the new part of the path, from the tip upward
+        node = self.tip;
+        while (node.depth > keep) : (node = node.parent.?) {
+            self.open_path.items[node.depth - 1] = node;
+        }
+    }
+
+    /// Container matching for the remainder of `path` once the rest of the
+    /// line is blank. Equivalent to calling matchContainer with
+    /// is_blank = true on each container in order: block quotes reject blank
+    /// lines, as does an empty list item that has already seen one (which can
+    /// only be the tip); everything else matches without consuming input.
+    /// Returns the deepest matched container.
+    fn matchBlankRest(self: *BlockParser, path: []const *Node) *Node {
+        const first_depth = path[0].depth;
+        const tip = path[path.len - 1];
+
+        var first_fail: ?*Node = null;
+        if (tip.type == .list_item and tip.is_empty_item and tip.seen_blank_after_item) {
+            first_fail = tip;
+        }
+        // Shallowest block quote at or below path[0]
+        var bq = tip.nearest_block_quote;
+        while (bq) |q| {
+            if (q.depth < first_depth) break;
+            first_fail = q;
+            bq = q.parent.?.nearest_block_quote;
+        }
+
+        const fail = first_fail orelse return tip;
+        return fail.parent orelse self.root;
     }
 
     fn matchContainer(self: *BlockParser, container: *Node, line: []const u8, offset: *usize, column: *usize, is_blank: bool) !bool {

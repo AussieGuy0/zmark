@@ -72,6 +72,18 @@ pub const Node = struct {
     // Track if this list item had trailing blank lines (for loose list detection)
     has_trailing_blank: bool = false,
 
+    // Ancestor info, maintained when a node is attached to a parent so the
+    // block parser can answer these questions without walking up the tree.
+    // Depth below the root (root is 0)
+    depth: usize = 0,
+    // Nearest block quote among this node and its ancestors
+    nearest_block_quote: ?*Node = null,
+    // Whether this node or one of its ancestors is a list item
+    in_list_item: bool = false,
+    // Set once the block parser has marked every list item from here up to
+    // the root as having a trailing blank line
+    trailing_blank_marked_up: bool = false,
+
     // Source location
     start_line: usize = 0,
     end_line: usize = 0,
@@ -85,8 +97,16 @@ pub const Node = struct {
         return node;
     }
 
+    fn setParent(self: *Node, parent: ?*Node) void {
+        self.parent = parent;
+        const p = parent orelse return;
+        self.depth = p.depth + 1;
+        self.nearest_block_quote = if (self.type == .block_quote) self else p.nearest_block_quote;
+        self.in_list_item = self.type == .list_item or p.in_list_item;
+    }
+
     pub fn appendChild(self: *Node, child: *Node) void {
-        child.parent = self;
+        child.setParent(self);
         if (self.last_child) |last| {
             last.next = child;
             child.prev = last;
@@ -106,7 +126,7 @@ pub const Node = struct {
             parent.last_child = sibling;
         }
         self.next = sibling;
-        sibling.parent = self.parent;
+        sibling.setParent(self.parent);
     }
 
     pub fn insertBefore(self: *Node, sibling: *Node) void {
@@ -118,7 +138,7 @@ pub const Node = struct {
             parent.first_child = sibling;
         }
         self.prev = sibling;
-        sibling.parent = self.parent;
+        sibling.setParent(self.parent);
     }
 
     pub fn unlink(self: *Node) void {
