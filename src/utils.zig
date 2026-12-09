@@ -187,6 +187,33 @@ pub fn skipSpacesFrom(s: []const u8, columns: usize, start_column: usize) SkipSp
     return .{ .bytes_consumed = i, .columns_consumed = col };
 }
 
+// Like skipSpacesFrom, but never goes past `columns`: a tab that would
+// overshoot is left unconsumed (so columns_consumed can be less than asked).
+pub fn skipWholeColumnsFrom(s: []const u8, columns: usize, start_column: usize) SkipSpacesResult {
+    var col: usize = 0;
+    var i: usize = 0;
+    while (i < s.len and col < columns) {
+        const width: usize = switch (s[i]) {
+            ' ' => 1,
+            '\t' => 4 - ((start_column + col) % 4),
+            else => break,
+        };
+        if (col + width > columns) break;
+        col += width;
+        i += 1;
+    }
+    return .{ .bytes_consumed = i, .columns_consumed = col };
+}
+
+test "skipWholeColumnsFrom stops before an overshooting tab" {
+    const r = skipWholeColumnsFrom("\tx", 3, 0);
+    try std.testing.expectEqual(@as(usize, 0), r.bytes_consumed);
+    const r2 = skipWholeColumnsFrom("  \tx", 3, 0);
+    try std.testing.expectEqual(@as(usize, 2), r2.bytes_consumed);
+    const r3 = skipWholeColumnsFrom("\t\tx", 4, 2);
+    try std.testing.expectEqual(@as(usize, 1), r3.bytes_consumed);
+}
+
 test "trim" {
     try std.testing.expectEqualStrings("hello", trim("  hello  "));
     try std.testing.expectEqualStrings("hello", trim("hello"));

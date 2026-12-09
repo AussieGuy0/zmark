@@ -4,14 +4,10 @@ A pure Zig CommonMark-compliant markdown parser.
 
 ## Features
 - Pure Zig implementation with no C dependencies
-- CommonMark 0.31.2 specification compliance (passes 649/652 of cmark tests)
+- CommonMark 0.31.2 specification compliance (passes all 652 spec examples)
 - Linear-time parsing that handles cmark's pathological inputs (deep nesting, unmatched delimiters) without stack overflows
 - Clean AST representation
 - HTML rendering
-
-### Known Limitations
-- Tabs edge case in code blocks within lists
-- Some tight/loose list detection edge cases
 
 ## Building
 

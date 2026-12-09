@@ -13,7 +13,6 @@ pub const BlockParser = struct {
     arena_allocator: std.mem.Allocator,
     lines: std.ArrayList([]const u8),
     line_number: usize,
-    offset: usize,
     column: usize,
     tip: *Node,
     root: *Node,
@@ -40,6 +39,12 @@ pub const BlockParser = struct {
     // parseBlockQuote / parseListItem and consumed by processLineContent's
     // loop, so deeply nested containers don't recurse.
     pending_content: ?[]const u8,
+    // Column where the content being processed by processLineContentOnce
+    // started, before its indentation was skipped. List item indents are
+    // relative to it.
+    content_base_column: usize,
+    // The current line was consumed by a link reference definition
+    line_is_refdef: bool,
     // Open containers from just below the root down to the tip, kept in sync
     // with `tip` incrementally (see syncOpenPath). open_path[d - 1] is the
     // open node at depth d.
@@ -69,7 +74,6 @@ pub const BlockParser = struct {
             // an initial buffer by overwriting it without deinit.
             .lines = .{},
             .line_number = 0,
-            .offset = 0,
             .column = 0,
             .tip = root,
             .root = root,
@@ -87,6 +91,8 @@ pub const BlockParser = struct {
             .is_lazy_continuation = false,
             .blank_line_before_next_item = false,
             .pending_content = null,
+            .content_base_column = 0,
+            .line_is_refdef = false,
             .open_path = .{},
             .thematic_break_kill_addr = 0,
             .thematic_break_kill_line = 0,
@@ -138,9 +144,9 @@ pub const BlockParser = struct {
     }
 
     fn incorporateLine(self: *BlockParser, line: []const u8) !void {
-        self.offset = 0;
         self.column = 0;
         self.is_lazy_continuation = false; // Reset at start of each line
+        self.line_is_refdef = false;
         self.current_line_original = line; // Store original line for refdef tracking
 
         const is_blank = utils.isBlankLine(line);
@@ -236,9 +242,12 @@ pub const BlockParser = struct {
         // If we consumed partial tabs, we need to prepend spaces for the unused portion
         const partial_tab_spaces = if (actual_column > current_column) actual_column - current_column else 0;
 
-        // The column offset for indentation processing
-        // After prepending spaces, content effectively starts at (actual_column - partial_tab_spaces)
-        const content_column = if (partial_tab_spaces > 0) actual_column - partial_tab_spaces else actual_column;
+        // The logical column where the remaining content starts. If a
+        // container stopped part way through a tab without consuming its byte,
+        // this is inside that tab and tab widths measured from here come out
+        // right. If a tab byte was consumed partially, the unused part is
+        // restored as spaces (above), which also start here.
+        const content_column = current_column;
 
         // Store the column for use in indentation processing
         self.column = content_column;
@@ -266,6 +275,11 @@ pub const BlockParser = struct {
 
         // Get remaining line content after container markers
         var remaining = if (current_offset < line.len) line[current_offset..] else "";
+
+        // Once this line's content is added, the containers it lands in no
+        // longer end with a blank line
+        // (A link reference definition adds no block, so it doesn't count.)
+        defer if (!utils.isBlankLine(remaining) and !self.line_is_refdef) self.clearTrailingBlanks();
 
         // If we consumed partial tabs, prepend spaces for the unused portion
         // but keep the rest of the content (including tabs) intact
@@ -313,23 +327,12 @@ pub const BlockParser = struct {
         // Store the remaining line before stripping indentation
         self.current_line_remaining = remaining;
 
-        // Check indentation of remaining content
-        const indent = utils.calculateIndentation(remaining);
+        // Check indentation of remaining content (tab stops are absolute)
+        const indent = utils.calculateIndentationFrom(remaining, content_column);
 
-        // Determine if we're in a list item
-        const in_list_item = self.tip.in_list_item;
-
-        // Track how much indentation we're going to strip
-        const indent_to_strip = if (!in_list_item) @min(indent, 3) else 0;
-
-        // Only strip up to 3 spaces of indentation if NOT in a list item
-        const content = if (indent_to_strip > 0)
-            utils.skipIndentation(remaining, indent_to_strip)
-        else
-            remaining;
-
-        // Store the stripped indent for use by parseListItem
-        self.offset = current_offset + indent_to_strip;
+        // Content without its (up to 3 columns of) indentation, for the checks
+        // below. processLineContent does its own stripping.
+        const content = if (indent < 4) utils.skipIndentation(remaining, indent) else remaining;
 
         // If we're in a code block but line is not indented enough, close it
         if (self.tip.type == .code_block and indent < 4) {
@@ -388,7 +391,7 @@ pub const BlockParser = struct {
         }
 
         // Process the line content
-        try self.processLineContent(content);
+        try self.processLineContent(remaining);
     }
 
     fn looksLikeStructuralElement(line: []const u8) bool {
@@ -466,6 +469,18 @@ pub const BlockParser = struct {
         }
 
         return false;
+    }
+
+    /// Clears the "ends with a blank line" marks from the tip and its
+    /// ancestors after a line with content was added to them. (Only list
+    /// items that end with a blank line make their list loose; a blank line
+    /// followed by more content inside the item doesn't.)
+    fn clearTrailingBlanks(self: *BlockParser) void {
+        var node = self.tip;
+        while (node != self.root) : (node = node.parent.?) {
+            node.has_trailing_blank = false;
+            node.trailing_blank_marked_up = false;
+        }
     }
 
     /// Brings open_path in line with the current tip. Only the part of the
@@ -593,20 +608,19 @@ pub const BlockParser = struct {
                 if (is_blank) return true;
 
                 // Check if line is indented enough to be part of this list item
+                // The item's indent is relative to where the enclosing
+                // container's content starts, which is where we are now
                 const item_indent = container.indent;
                 const line_indent = utils.calculateIndentationFrom(line[offset.*..], column.*);
-                const absolute_indent = column.* + line_indent;
 
-                if (absolute_indent >= item_indent) {
-                    // Consume the required indentation (in columns, not bytes)
-                    // We need to consume (item_indent - column.*) columns
-                    // If we've already consumed more than needed, don't consume more
-                    if (column.* < item_indent) {
-                        const columns_to_consume = item_indent - column.*;
-                        const skip_result = utils.skipSpacesFrom(line[offset.*..], columns_to_consume, column.*);
-                        offset.* += skip_result.bytes_consumed;
-                        column.* += skip_result.columns_consumed;
-                    }
+                if (line_indent >= item_indent) {
+                    // Consume exactly the item's indentation, in columns. If
+                    // that ends inside a tab, leave the tab byte in place: the
+                    // logical column is then part way through it, and the rest
+                    // of its width still counts as indentation.
+                    const skip_result = utils.skipWholeColumnsFrom(line[offset.*..], item_indent, column.*);
+                    offset.* += skip_result.bytes_consumed;
+                    column.* += item_indent;
                     return true;
                 }
 
@@ -658,16 +672,21 @@ pub const BlockParser = struct {
         }
     }
 
-    fn processLineContentOnce(self: *BlockParser, content: []const u8) anyerror!void {
+    fn processLineContentOnce(self: *BlockParser, unstripped: []const u8) anyerror!void {
+        // Column where this content starts: the content start of the
+        // container that new blocks opened here go into
+        self.content_base_column = self.column;
+        self.current_line_remaining = unstripped;
+
         // Lazy continuation lines should just be added to the paragraph
         // Don't try to parse them as structural elements
         if (self.is_lazy_continuation) {
-            try self.addTextToParagraph(content);
+            try self.addTextToParagraph(unstripped);
             return;
         }
 
         // Check if content is blank (after container markers have been stripped)
-        const is_blank_content = utils.isBlankLine(content);
+        const is_blank_content = utils.isBlankLine(unstripped);
 
         if (is_blank_content) {
             // Blank line within a container - close paragraph if open
@@ -683,15 +702,23 @@ pub const BlockParser = struct {
         }
 
         // Check for indented code block (4+ spaces and not in paragraph)
-        const content_indent = utils.calculateIndentation(content);
+        const content_indent = utils.calculateIndentationFrom(unstripped, self.column);
         if (content_indent >= 4 and self.tip.type != .paragraph and self.partial_refdef == null) {
-            try self.addToCodeBlock(content);
+            try self.addToCodeBlock(unstripped);
             return;
         }
+
+        // Other blocks may be indented up to 3 columns: skip that indentation
+        const content = if (content_indent < 4) blk: {
+            const skipped = utils.skipSpacesFrom(unstripped, content_indent, self.column);
+            self.column += content_indent;
+            break :blk unstripped[skipped.bytes_consumed..];
+        } else unstripped;
 
         // If we have a partial link reference definition, try to continue it
         if (self.partial_refdef != null) {
             if (try self.continuePartialRefDef(content)) {
+                self.line_is_refdef = true;
                 return;
             }
         }
@@ -699,6 +726,7 @@ pub const BlockParser = struct {
         // Try to match link reference definition (must be at start, not in paragraph)
         if (self.tip.type != .paragraph) {
             if (try self.parseLinkReferenceDefinition(content)) {
+                self.line_is_refdef = true;
                 return;
             }
         }
@@ -715,8 +743,7 @@ pub const BlockParser = struct {
 
         // Try to match fenced code block opening
         // Calculate the original indent from current_line_remaining
-        const original_indent = utils.calculateIndentation(self.current_line_remaining);
-        const fence_indent = @min(original_indent, 3); // We strip up to 3 spaces
+        const fence_indent = @min(content_indent, 3); // We strip up to 3 spaces
         if (try self.parseFencedCodeBlock(content, fence_indent)) {
             return;
         }
@@ -765,8 +792,9 @@ pub const BlockParser = struct {
         // Remove the > and optional following space (up to 1 column)
         // Use column-based skipping to handle tabs correctly
         const after_marker = line[1..];
-        const skip_result = try utils.skipIndentationAllocFrom(self.arena_allocator, after_marker, 1, 1);
+        const skip_result = try utils.skipIndentationAllocFrom(self.arena_allocator, after_marker, 1, self.column + 1);
         const content = skip_result.content;
+        const space_consumed = after_marker.len > 0 and (after_marker[0] == ' ' or after_marker[0] == '\t');
 
         // If content is now empty, just return
         if (content.len == 0) {
@@ -776,7 +804,7 @@ pub const BlockParser = struct {
         // Update column position for further processing
         // We've consumed '>' (1 column) and up to 1 more column for optional space
         // The prepended spaces from partial tab consumption are part of the content now
-        self.column += 2; // '>' plus optional space (1 column each)
+        self.column += 1 + @as(usize, @intFromBool(space_consumed)); // '>' plus optional space
         self.current_line_remaining = content;
 
         // Let processLineContent continue with the rest of the line
@@ -1243,7 +1271,7 @@ pub const BlockParser = struct {
         // Skip the marker and the required space (up to 1 column)
         // Use column-based skipping to handle tabs correctly
         const after_marker = line[marker_end..];
-        const skip_required = try utils.skipIndentationAllocFrom(self.arena_allocator, after_marker, 1, marker_end);
+        const skip_required = try utils.skipIndentationAllocFrom(self.arena_allocator, after_marker, 1, self.column + marker_end);
         var after_required = skip_required.content;
 
         // Count additional spaces/tabs after the required space
@@ -1257,7 +1285,7 @@ pub const BlockParser = struct {
             } else if (c == '\t') {
                 // Tab counts as moving to next tab stop
                 // We're now at column (marker_width + spaces_count), but need to account for partial tab
-                const current_col = marker_width + spaces_count;
+                const current_col = self.column + marker_width + spaces_count;
                 spaces_count += 4 - (current_col % 4);
                 temp_pos += 1;
                 break;
@@ -1284,10 +1312,13 @@ pub const BlockParser = struct {
         // Content indent calculation:
         // If there's no content on this line, use marker + 1 space as the required indentation
         // Otherwise, use marker + all spaces consumed (up to 4 after the required space)
+        // Relative to the start of the enclosing container's content, which
+        // is what later lines are measured against
+        const marker_offset = self.column - self.content_base_column;
         const content_indent = if (content.len == 0)
-            self.offset + marker_width
+            marker_offset + marker_width
         else
-            self.offset + marker_width + @min(spaces_after_marker, 4);
+            marker_offset + marker_width + @min(spaces_after_marker, 4);
 
         // Close paragraph if open
         if (self.tip.type == .paragraph) {

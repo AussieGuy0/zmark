@@ -3,27 +3,10 @@
 //! This module runs the official CommonMark spec tests against the ZMark parser.
 //! The spec.txt file is a copy of tests/spec.txt and should be updated when the
 //! spec changes.
-//!
-//! Skipped tests (3 total):
-//! - Example 5: Tabs edge case in code blocks within lists
-//! - Examples 260, 319: Tight/loose list detection edge cases
 
 const std = @import("std");
 const Parser = @import("parser.zig").Parser;
 const HtmlRenderer = @import("html.zig").HtmlRenderer;
-
-const SkipReason = enum {
-    tabs_edge_case,
-    tight_loose_detection,
-};
-
-fn shouldSkip(example_num: usize) ?SkipReason {
-    return switch (example_num) {
-        5 => .tabs_edge_case,
-        260, 319 => .tight_loose_detection,
-        else => null,
-    };
-}
 
 const TestCase = struct {
     example: usize,
@@ -264,7 +247,6 @@ test "CommonMark spec compliance" {
 
     var passed: usize = 0;
     var failed: usize = 0;
-    var skipped: usize = 0;
     var total: usize = 0;
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -281,11 +263,6 @@ test "CommonMark spec compliance" {
     while (try iter.next()) |tc| {
         total += 1;
 
-        if (shouldSkip(tc.example)) |_| {
-            skipped += 1;
-            continue;
-        }
-
         runTest(arena_alloc, tc) catch {
             failed += 1;
             continue;
@@ -294,7 +271,7 @@ test "CommonMark spec compliance" {
     }
 
     std.debug.print("\n=== CommonMark Spec Test Results ===\n", .{});
-    std.debug.print("Passed: {d}, Failed: {d}, Skipped: {d}, Total: {d}\n", .{ passed, failed, skipped, total });
+    std.debug.print("Passed: {d}, Failed: {d}, Total: {d}\n", .{ passed, failed, total });
 
     if (failed > 0) {
         return error.SomeTestsFailed;
@@ -321,4 +298,30 @@ test "spec test iterator works" {
         }
     }
     try std.testing.expect(count > 600);
+}
+
+fn expectHtml(markdown: []const u8, expected: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var parser = try Parser.init(allocator);
+    defer parser.deinit();
+    const ast = try parser.parse(markdown);
+
+    var renderer = try HtmlRenderer.init(allocator);
+    defer renderer.deinit();
+    const html = try renderer.render(ast);
+    defer allocator.free(html);
+
+    try std.testing.expectEqualStrings(expected, html);
+}
+
+// Cases outside the spec examples that were once rendered wrongly
+test "regressions" {
+    // A nested list item indented past its parent's content
+    try expectHtml("- a\n   - b\n", "<ul>\n<li>a\n<ul>\n<li>b</li>\n</ul>\n</li>\n</ul>\n");
+    // A bare `>` line is a blank line inside a block-quoted list item
+    try expectHtml("> - a\n>\n>   b\n", "<blockquote>\n<ul>\n<li><p>a</p>\n<p>b</p>\n</li>\n</ul>\n</blockquote>\n");
+    // A blank line deep inside a nested item doesn't make the outer list loose
+    try expectHtml("- a\n  - b\n\n    c\n", "<ul>\n<li>a\n<ul>\n<li><p>b</p>\n<p>c</p>\n</li>\n</ul>\n</li>\n</ul>\n");
+    // NUL is replaced with U+FFFD
+    try expectHtml("a\x00b", "<p>a\u{FFFD}b</p>\n");
 }
