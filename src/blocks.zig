@@ -46,6 +46,12 @@ pub const BlockParser = struct {
     content_base_column: usize,
     // The current line was consumed by a link reference definition
     line_is_refdef: bool,
+    // Lines of the code or HTML block being filled, joined with '\n'. The
+    // node's literal is set from it once another block starts or the parse
+    // ends, so adding a line doesn't copy the block's text so far.
+    literal_node: ?*Node = null,
+    literal_buf: std.ArrayList(u8) = .empty,
+    literal_lines: usize = 0,
     // Open containers from just below the root down to the tip, kept in sync
     // with `tip` incrementally (see syncOpenPath). open_path[d - 1] is the
     // open node at depth d.
@@ -104,6 +110,7 @@ pub const BlockParser = struct {
         // Free the lines array
         self.lines.deinit(self.allocator);
         self.open_path.deinit(self.allocator);
+        self.literal_buf.deinit(self.allocator);
         // Free the reference map
         self.refmap.deinit();
         // Free partial refdef if present
@@ -136,6 +143,7 @@ pub const BlockParser = struct {
         }
 
         // Finalize all code blocks (trim trailing newlines)
+        try self.flushLiteral();
         try self.finalizeCodeBlocks(self.root);
 
         // Close all open blocks
@@ -337,15 +345,7 @@ pub const BlockParser = struct {
 
         // If we're in a code block but line is not indented enough, close it
         if (self.tip.type == .code_block and indent < 4) {
-            // Trim trailing newlines from code block literal
-            if (self.tip.literal) |lit| {
-                var end = lit.len;
-                // Remove all trailing newlines
-                while (end > 0 and lit[end - 1] == '\n') {
-                    end -= 1;
-                }
-                self.tip.literal = lit[0..end];
-            }
+            // (Trailing blank lines are trimmed by finalizeCodeBlocks)
             self.tip = self.tip.parent.?;
         }
 
@@ -1067,15 +1067,7 @@ pub const BlockParser = struct {
         const result = try utils.skipIndentationAllocFrom(self.arena_allocator, line, 4, self.column);
         const content = result.content;
 
-        // Append line to code block literal
-        const current_literal = self.tip.literal orelse "";
-        const new_literal = if (current_literal.len > 0)
-            try std.fmt.allocPrint(self.arena_allocator, "{s}\n{s}", .{ current_literal, content })
-        else
-            try self.arena_allocator.dupe(u8, content);
-
-        self.tip.literal = new_literal;
-        self.tip.end_line = self.line_number;
+        try self.appendLiteralLine(self.tip, content);
     }
 
     fn parseFencedCodeBlock(self: *BlockParser, line: []const u8, indent: usize) !bool {
@@ -1183,15 +1175,30 @@ pub const BlockParser = struct {
         const to_remove = @min(indent, self.fence_indent);
         const content = utils.skipIndentation(line, to_remove);
 
-        // Append line to code block literal
-        const current_literal = self.tip.literal;
-        const new_literal = if (current_literal) |lit|
-            try std.fmt.allocPrint(self.arena_allocator, "{s}\n{s}", .{ lit, content })
-        else
-            try self.arena_allocator.dupe(u8, content);
+        try self.appendLiteralLine(self.tip, content);
+    }
 
-        self.tip.literal = new_literal;
-        self.tip.end_line = self.line_number;
+    // Adds a line to the literal of a code or HTML block
+    fn appendLiteralLine(self: *BlockParser, node: *Node, line: []const u8) !void {
+        if (self.literal_node != node) {
+            try self.flushLiteral();
+            self.literal_node = node;
+        }
+        if (self.literal_lines > 0) try self.literal_buf.append(self.allocator, '\n');
+        try self.literal_buf.appendSlice(self.allocator, line);
+        self.literal_lines += 1;
+        node.end_line = self.line_number;
+    }
+
+    // Sets the literal of the block whose lines are being collected
+    fn flushLiteral(self: *BlockParser) !void {
+        const node = self.literal_node orelse return;
+        if (self.literal_lines > 0) {
+            node.literal = try self.arena_allocator.dupe(u8, self.literal_buf.items);
+        }
+        self.literal_buf.clearRetainingCapacity();
+        self.literal_lines = 0;
+        self.literal_node = null;
     }
 
     fn parseListItem(self: *BlockParser, line: []const u8) !bool {
@@ -1432,8 +1439,8 @@ pub const BlockParser = struct {
         // Create HTML block - use original line to preserve indentation
         const html_block = try Node.create(self.arena_allocator, .html_block);
         html_block.start_line = self.line_number;
-        html_block.literal = try self.arena_allocator.dupe(u8, original_line);
         self.tip.appendChild(html_block);
+        try self.appendLiteralLine(html_block, original_line);
         self.tip = html_block;
 
         self.in_html_block = true;
@@ -1739,14 +1746,7 @@ pub const BlockParser = struct {
     }
 
     fn addToHtmlBlock(self: *BlockParser, line: []const u8) !void {
-        const current_literal = self.tip.literal orelse "";
-        const new_literal = if (current_literal.len > 0)
-            try std.fmt.allocPrint(self.arena_allocator, "{s}\n{s}", .{ current_literal, line })
-        else
-            try self.arena_allocator.dupe(u8, line);
-
-        self.tip.literal = new_literal;
-        self.tip.end_line = self.line_number;
+        try self.appendLiteralLine(self.tip, line);
     }
 
     fn parseLinkReferenceDefinition(self: *BlockParser, line: []const u8) !bool {

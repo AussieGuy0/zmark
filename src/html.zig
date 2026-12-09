@@ -160,12 +160,11 @@ pub const HtmlRenderer = struct {
                     }
                 }
                 try self.buffer.appendSlice(self.allocator, ">");
+                // The literal is the lines joined with newlines (null if
+                // there are none); each line ends with a newline
                 if (node.literal) |lit| {
                     try self.escapeHtml(lit);
-                    // Code blocks always end with a newline
-                    if (lit.len > 0) {
-                        try self.buffer.appendSlice(self.allocator, "\n");
-                    }
+                    try self.buffer.appendSlice(self.allocator, "\n");
                 }
                 try self.buffer.appendSlice(self.allocator, "</code></pre>\n");
             },
