@@ -38,7 +38,13 @@ pub const Parser = struct {
         var block_parser = try BlockParser.init(self.allocator, arena_allocator, self.root);
         defer block_parser.deinit();
 
-        try block_parser.parse(input);
+        // Spec 2.3: U+0000 must be replaced with U+FFFD.
+        const source = if (std.mem.indexOfScalar(u8, input, 0) == null)
+            input
+        else
+            try std.mem.replaceOwned(u8, arena_allocator, input, "\x00", "\u{FFFD}");
+
+        try block_parser.parse(source);
 
         // Parse inline content
         var inline_parser = InlineParser.init(self.allocator, arena_allocator, &block_parser.refmap);
@@ -47,6 +53,17 @@ pub const Parser = struct {
         return self.root;
     }
 };
+
+test "parser replaces NUL with U+FFFD" {
+    const allocator = std.testing.allocator;
+    var parser = try Parser.init(allocator);
+    defer parser.deinit();
+
+    const result = try parser.parse("a\x00b");
+    const para = result.first_child.?;
+    const text = para.first_child.?;
+    try std.testing.expectEqualStrings("a\u{FFFD}b", text.literal.?);
+}
 
 test "parser basic" {
     const allocator = std.testing.allocator;
