@@ -15,9 +15,12 @@ pub fn main(init: std.process.Init) !void {
     _ = args.skip(); // Skip program name
 
     var unsafe_mode = false;
+    var smart_mode = false;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--unsafe")) {
             unsafe_mode = true;
+        } else if (std.mem.eql(u8, arg, "--smart")) {
+            smart_mode = true;
         } else if (std.mem.eql(u8, arg, "--help")) {
             try printHelp(io);
             return;
@@ -34,7 +37,7 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(input);
 
     // Parse markdown
-    var parser = try Parser.init(allocator);
+    var parser = try Parser.initWithOptions(allocator, .{ .smart = smart_mode });
     defer parser.deinit();
 
     const ast = try parser.parse(input);
@@ -61,6 +64,8 @@ fn printHelp(io: std.Io) !void {
         \\  --version  Show version information
         \\  --unsafe   Render raw HTML and dangerous links (javascript: etc.)
         \\             as written. By default they are omitted.
+        \\  --smart    Use smart punctuation: curly quotes, en/em dashes
+        \\             for -- and ---, and an ellipsis for ...
         \\
         \\Reads markdown from stdin and writes HTML to stdout.
         \\

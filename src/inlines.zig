@@ -10,6 +10,16 @@ pub const InlineParser = struct {
     allocator: std.mem.Allocator,
     arena_allocator: std.mem.Allocator,
     refmap: *const std.StringHashMap(RefDef),
+    // Smart punctuation (curly quotes, dashes, ellipses)
+    smart: bool = false,
+
+    const left_single_quote = "\u{2018}";
+    const right_single_quote = "\u{2019}";
+    const left_double_quote = "\u{201C}";
+    const right_double_quote = "\u{201D}";
+    const ellipsis = "\u{2026}";
+    const en_dash = "\u{2013}";
+    const em_dash = "\u{2014}";
 
     pub fn init(allocator: std.mem.Allocator, arena_allocator: std.mem.Allocator, refmap: *const std.StringHashMap(RefDef)) InlineParser {
         return InlineParser{
@@ -69,9 +79,10 @@ pub const InlineParser = struct {
         try self.parseInlines(block_node, text);
     }
 
-    // A run of `*` or `_` on the emphasis delimiter stack
+    // A run of `*` or `_` (or, with smart punctuation, a single `'` or `"`)
+    // on the emphasis delimiter stack
     const Delimiter = struct {
-        char: u8, // '*' or '_'
+        char: u8, // '*', '_', '\'' or '"'
         num: usize, // number of delimiters remaining (== node.literal.len)
         orig_num: usize, // original length of the run
         node: *Node, // text node holding the run
@@ -401,6 +412,21 @@ pub const InlineParser = struct {
                 '&' => try self.handleEntity(&s),
                 '<' => try self.handleAngle(&s),
                 '*', '_' => try self.handleDelimiters(&s),
+                '\'', '"' => {
+                    if (self.smart) try self.handleQuote(&s) else s.pos += 1;
+                },
+                '-' => {
+                    if (self.smart) try self.handleHyphens(&s) else s.pos += 1;
+                },
+                '.' => {
+                    if (self.smart and std.mem.startsWith(u8, text[s.pos..], "...")) {
+                        const node = try Node.create(self.arena_allocator, .text);
+                        node.literal = ellipsis;
+                        try self.emitNode(&s, node, s.pos, s.pos + 3);
+                    } else {
+                        s.pos += 1;
+                    }
+                },
                 '[' => try self.pushBracket(&s, false),
                 '!' => {
                     if (s.pos + 1 < text.len and text[s.pos + 1] == '[') {
@@ -567,21 +593,95 @@ pub const InlineParser = struct {
         const can_open = self.canOpenEmphasis(text, start, run_len, ch);
         const can_close = self.canCloseEmphasis(text, start, run_len, ch);
         if (can_open or can_close) {
-            const delim = try self.arena_allocator.create(Delimiter);
-            delim.* = .{
-                .char = ch,
-                .num = run_len,
-                .orig_num = run_len,
-                .node = delim_node,
-                .pos = start,
-                .can_open = can_open,
-                .can_close = can_close,
-                .prev = s.delim_top,
-                .next = null,
-            };
-            if (s.delim_top) |top| top.next = delim;
-            s.delim_top = delim;
+            try self.pushDelimiter(s, ch, run_len, delim_node, start, can_open, can_close);
         }
+    }
+
+    // Smart punctuation: a straight quote becomes a delimiter that is later
+    // matched like emphasis, turning matched pairs into left/right quotes
+    // (as cmark does). Unmatched single quotes are apostrophes.
+    fn handleQuote(self: *InlineParser, s: *Subject) !void {
+        const text = s.text;
+        const start = s.pos;
+        const ch = text[start];
+
+        const left = isLeftFlanking(text, start, 1);
+        const right = isRightFlanking(text, start, 1);
+        const before = getCodepointBefore(text, start);
+        // A quote right after `]` or `)` can't open
+        const after_bracket = before != null and (before.? == ']' or before.? == ')');
+        const can_open = left and !right and !after_bracket;
+        const can_close = right;
+
+        const delim_node = try Node.create(self.arena_allocator, .text);
+        delim_node.literal = if (ch == '\'')
+            right_single_quote
+        else if (can_close)
+            right_double_quote
+        else
+            left_double_quote;
+        try self.emitNode(s, delim_node, start, start + 1);
+
+        if (can_open or can_close) {
+            try self.pushDelimiter(s, ch, 1, delim_node, start, can_open, can_close);
+        }
+    }
+
+    // Smart punctuation: `--` is an en dash and `---` an em dash. Longer runs
+    // become all em dashes or all en dashes when the length allows, otherwise
+    // em dashes followed by as few en dashes as possible (as cmark does).
+    fn handleHyphens(self: *InlineParser, s: *Subject) !void {
+        const text = s.text;
+        const start = s.pos;
+        var end = start;
+        while (end < text.len and text[end] == '-') end += 1;
+        const n = end - start;
+        if (n == 1) {
+            s.pos = end;
+            return;
+        }
+
+        var em_count: usize = undefined;
+        var en_count: usize = undefined;
+        if (n % 3 == 0) {
+            em_count = n / 3;
+            en_count = 0;
+        } else if (n % 2 == 0) {
+            em_count = 0;
+            en_count = n / 2;
+        } else if (n % 3 == 2) {
+            em_count = (n - 2) / 3;
+            en_count = 1;
+        } else {
+            em_count = (n - 4) / 3;
+            en_count = 2;
+        }
+
+        const out = try self.arena_allocator.alloc(u8, (em_count + en_count) * 3);
+        var i: usize = 0;
+        while (i < em_count) : (i += 1) @memcpy(out[i * 3 ..][0..3], em_dash);
+        while (i < em_count + en_count) : (i += 1) @memcpy(out[i * 3 ..][0..3], en_dash);
+
+        const node = try Node.create(self.arena_allocator, .text);
+        node.literal = out;
+        try self.emitNode(s, node, start, end);
+    }
+
+    fn pushDelimiter(self: *InlineParser, s: *Subject, ch: u8, len: usize, node: *Node, pos: usize, can_open: bool, can_close: bool) !void {
+        const delim = try self.arena_allocator.create(Delimiter);
+        delim.* = .{
+            .char = ch,
+            .num = len,
+            .orig_num = len,
+            .node = node,
+            .pos = pos,
+            .can_open = can_open,
+            .can_close = can_close,
+            .prev = s.delim_top,
+            .next = null,
+        };
+        if (s.delim_top) |top| top.next = delim;
+        s.delim_top = delim;
     }
 
     fn pushBracket(self: *InlineParser, s: *Subject, image: bool) !void {
@@ -846,7 +946,7 @@ pub const InlineParser = struct {
         // with keys at or below this are known not to match such a closer.
         // Positions rather than pointers, since delimiters get removed.
         const base: usize = if (stack_bottom) |sb| sb.pos + 1 else 0;
-        var openers_bottom: [2][2][3]usize = undefined;
+        var openers_bottom: [4][2][3]usize = undefined;
         for (&openers_bottom) |*a| for (a) |*b| for (b) |*c| {
             c.* = base;
         };
@@ -866,8 +966,15 @@ pub const InlineParser = struct {
                 continue;
             }
 
-            const ci: usize = if (closer.char == '*') 0 else 1;
-            const oi: usize = if (closer.can_open) 1 else 0;
+            const is_quote = closer.char == '\'' or closer.char == '"';
+            const ci: usize = switch (closer.char) {
+                '*' => 0,
+                '_' => 1,
+                '\'' => 2,
+                else => 3,
+            };
+            // Whether a quote closer can also open doesn't affect matching
+            const oi: usize = if (closer.can_open and !is_quote) 1 else 0;
             const mi = closer.orig_num % 3;
 
             // Look back for a matching opener
@@ -886,6 +993,20 @@ pub const InlineParser = struct {
                     if (!odd_match) break;
                 }
                 opener_opt = op.prev;
+            }
+
+            if (is_quote) {
+                // The closer is a right quote either way; a matched opener
+                // becomes a left quote. Delimiters between them stay.
+                closer.node.literal = if (closer.char == '\'') right_single_quote else right_double_quote;
+                const next = closer.next;
+                if (opener_opt) |opener| {
+                    opener.node.literal = if (closer.char == '\'') left_single_quote else left_double_quote;
+                    removeDelimiter(s, opener);
+                    removeDelimiter(s, closer);
+                    closer_opt = next;
+                    continue;
+                }
             }
 
             if (opener_opt) |opener| {

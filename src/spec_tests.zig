@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Parser = @import("parser.zig").Parser;
+const ParserOptions = @import("parser.zig").Options;
 const HtmlRenderer = @import("html.zig").HtmlRenderer;
 
 const TestCase = struct {
@@ -215,8 +216,8 @@ fn normalizeHtml(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
     return result.toOwnedSlice(allocator);
 }
 
-fn runTest(allocator: std.mem.Allocator, tc: TestCase) !void {
-    var parser = try Parser.init(allocator);
+fn runTest(allocator: std.mem.Allocator, tc: TestCase, options: ParserOptions) !void {
+    var parser = try Parser.initWithOptions(allocator, options);
     defer parser.deinit();
 
     const root = try parser.parse(tc.markdown);
@@ -243,7 +244,7 @@ fn runTest(allocator: std.mem.Allocator, tc: TestCase) !void {
     }
 }
 
-fn runSpecFile(path: []const u8, title: []const u8) !void {
+fn runSpecFile(path: []const u8, title: []const u8, options: ParserOptions) !void {
     const allocator = std.testing.allocator;
 
     var passed: usize = 0;
@@ -263,7 +264,7 @@ fn runSpecFile(path: []const u8, title: []const u8) !void {
 
     while (try iter.next()) |tc| {
         total += 1;
-        runTest(arena_alloc, tc) catch {
+        runTest(arena_alloc, tc, options) catch {
             failed += 1;
             continue;
         };
@@ -280,11 +281,15 @@ fn runSpecFile(path: []const u8, title: []const u8) !void {
 }
 
 test "CommonMark spec compliance" {
-    try runSpecFile("tests/spec.txt", "CommonMark Spec Test Results");
+    try runSpecFile("tests/spec.txt", "CommonMark Spec Test Results", .{});
 }
 
 test "cmark regression tests" {
-    try runSpecFile("tests/regression.txt", "cmark Regression Test Results");
+    try runSpecFile("tests/regression.txt", "cmark Regression Test Results", .{});
+}
+
+test "cmark smart punctuation tests" {
+    try runSpecFile("tests/smart_punct.txt", "cmark Smart Punctuation Test Results", .{ .smart = true });
 }
 
 test "spec test iterator works" {

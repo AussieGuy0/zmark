@@ -6,8 +6,9 @@ A pure Zig CommonMark-compliant markdown parser.
 - Pure Zig implementation with no C dependencies
 - CommonMark 0.31.2 specification compliance (passes all 652 spec examples)
 - Linear-time parsing that handles cmark's pathological inputs (deep nesting, unmatched delimiters) without stack overflows
+- Optional smart punctuation (curly quotes, en/em dashes, ellipses), as cmark's `--smart`
 - Clean AST representation
-- HTML rendering
+- HTML rendering, safe by default
 
 ## Building
 
@@ -38,23 +39,31 @@ Use in your code:
 const std = @import("std");
 const zmark = @import("zmark");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     var parser = try zmark.Parser.init(allocator);
     defer parser.deinit();
 
     const ast = try parser.parse("# Hello, World!");
-    
+
     var renderer = try zmark.html.HtmlRenderer.init(allocator);
     defer renderer.deinit();
     const output = try renderer.render(ast);
     defer allocator.free(output);
-    
-    std.debug.print("{s}", .{output});
+
+    try std.Io.File.stdout().writeStreamingAll(init.io, output);
 }
+```
+
+#### Smart punctuation
+
+Off by default. When enabled, straight quotes become curly quotes (`'` with no
+matching quote is an apostrophe), `--` becomes an en dash, `---` an em dash,
+and `...` an ellipsis. Backslash-escaped characters are left alone.
+
+```zig
+var parser = try zmark.Parser.initWithOptions(allocator, .{ .smart = true });
 ```
 
 #### Raw HTML and unsafe links
@@ -77,6 +86,9 @@ var renderer = try zmark.html.HtmlRenderer.initWithOptions(allocator, .{ .unsafe
 # Pass raw HTML and unsafe links through as written
 ./zig-out/bin/zmark --unsafe < input.md > output.html
 
+# Smart punctuation
+./zig-out/bin/zmark --smart < input.md > output.html
+
 # Or use zig build run
 zig build run < input.md > output.html
 ```
@@ -94,6 +106,8 @@ cmark's Python test scripts in `tests/` can also be run against the CLI:
 zig build -Doptimize=ReleaseFast
 cd tests
 python3 spec_tests.py --spec spec.txt --program ../zig-out/bin/zmark
+python3 spec_tests.py --spec regression.txt --program ../zig-out/bin/zmark
+python3 spec_tests.py --spec smart_punct.txt --program "../zig-out/bin/zmark --smart"
 python3 entity_tests.py --program ../zig-out/bin/zmark
 python3 pathological_tests.py --program ../zig-out/bin/zmark
 ```
