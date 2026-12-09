@@ -139,6 +139,34 @@ pub const Node = struct {
         self.prev = null;
     }
 
+    /// Iterator over all descendants of a node in document (pre-order)
+    /// order, excluding the node itself. Uses no recursion or allocation.
+    pub const DescendantIterator = struct {
+        root: *Node,
+        current: ?*Node,
+
+        pub fn next(self: *DescendantIterator) ?*Node {
+            const node = self.current orelse return null;
+            self.current = nextPreorder(node, self.root);
+            return node;
+        }
+    };
+
+    pub fn descendants(self: *Node) DescendantIterator {
+        return .{ .root = self, .current = self.first_child };
+    }
+
+    /// The node after `node` in a pre-order walk of `root`'s subtree, or null.
+    pub fn nextPreorder(node: *Node, root: *Node) ?*Node {
+        if (node.first_child) |c| return c;
+        var n = node;
+        while (n != root) {
+            if (n.next) |sib| return sib;
+            n = n.parent orelse return null;
+        }
+        return null;
+    }
+
     pub fn isContainer(self: *Node) bool {
         return switch (self.type) {
             .document, .block_quote, .list, .list_item => true,

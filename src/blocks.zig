@@ -35,6 +35,11 @@ pub const BlockParser = struct {
     is_lazy_continuation: bool,
     // Track if we've seen a blank line at the list level (between items)
     blank_line_before_next_item: bool,
+    // Content left over after a container marker (block quote `>` or list
+    // marker) that still needs block-level processing. Set by
+    // parseBlockQuote / parseListItem and consumed by processLineContent's
+    // loop, so deeply nested containers don't recurse.
+    pending_content: ?[]const u8,
 
     const PartialRefDef = struct {
         label: []const u8,
@@ -73,6 +78,7 @@ pub const BlockParser = struct {
             .current_line_original = "",
             .is_lazy_continuation = false,
             .blank_line_before_next_item = false,
+            .pending_content = null,
         };
     }
 
@@ -198,7 +204,10 @@ pub const BlockParser = struct {
         var matched_container = self.root;
 
         for (path.items) |container| {
-            const matched = try self.matchContainer(container, line, &current_offset, &current_column, is_blank);
+            // Blank-ness is judged on what's left after the markers matched so far,
+            // so e.g. a bare `>` line counts as blank inside a block quote.
+            const rest_blank = utils.isBlankLine(line[current_offset..]);
+            const matched = try self.matchContainer(container, line, &current_offset, &current_column, rest_blank);
             if (!matched) break;
             matched_container = container;
         }
@@ -587,7 +596,23 @@ pub const BlockParser = struct {
         }
     }
 
-    fn processLineContent(self: *BlockParser, content: []const u8) anyerror!void {
+    fn processLineContent(self: *BlockParser, initial_content: []const u8) anyerror!void {
+        const saved_column = self.column;
+        const saved_line = self.current_line_remaining;
+        defer {
+            self.current_line_remaining = saved_line;
+            self.column = saved_column;
+        }
+
+        var content = initial_content;
+        while (true) {
+            self.pending_content = null;
+            try self.processLineContentOnce(content);
+            content = self.pending_content orelse break;
+        }
+    }
+
+    fn processLineContentOnce(self: *BlockParser, content: []const u8) anyerror!void {
         // Lazy continuation lines should just be added to the paragraph
         // Don't try to parse them as structural elements
         if (self.is_lazy_continuation) {
@@ -702,23 +727,14 @@ pub const BlockParser = struct {
             return true;
         }
 
-        // Update column position for recursive processing
+        // Update column position for further processing
         // We've consumed '>' (1 column) and up to 1 more column for optional space
         // The prepended spaces from partial tab consumption are part of the content now
-        const saved_column = self.column;
-        const columns_consumed = 2; // '>' plus optional space (1 column each)
-        self.column = saved_column + columns_consumed;
-
-        // Update current_line_remaining for recursive call
-        const saved_line = self.current_line_remaining;
+        self.column += 2; // '>' plus optional space (1 column each)
         self.current_line_remaining = content;
 
-        // Process the rest of the line recursively
-        try self.processLineContent(content);
-
-        // Restore for safety (though it shouldn't matter)
-        self.current_line_remaining = saved_line;
-        self.column = saved_column;
+        // Let processLineContent continue with the rest of the line
+        self.pending_content = content;
 
         return true;
     }
@@ -1278,24 +1294,15 @@ pub const BlockParser = struct {
 
         // Add content if present
         if (content.len > 0) {
-            // Update column position for recursive processing
+            // Update column position for further processing
             // We've consumed the marker + required space + any additional spaces
             // The partial_tab_spaces are prepended to content, so they don't reduce columns consumed
-            const saved_column = self.column;
-            const columns_consumed = marker_width + spaces_after_marker;
-            self.column = saved_column + columns_consumed;
-
-            // Update current_line_remaining for recursive call
-            const saved_line = self.current_line_remaining;
+            self.column += marker_width + spaces_after_marker;
             self.current_line_remaining = content;
 
-            // Process the content through normal block parsing
-            // This allows headings, nested lists, block quotes, etc. to be recognized
-            try self.processLineContent(content);
-
-            // Restore for safety (though it shouldn't matter)
-            self.current_line_remaining = saved_line;
-            self.column = saved_column;
+            // Let processLineContent run normal block parsing on the content,
+            // so headings, nested lists, block quotes, etc. are recognized
+            self.pending_content = content;
         }
 
         return true;
@@ -2444,30 +2451,20 @@ pub const BlockParser = struct {
     }
 
     // Recursively finalize all code blocks in the tree
-    fn finalizeCodeBlocks(self: *BlockParser, node: *Node) !void {
-        // Process children first
-        var child = node.first_child;
-        while (child) |c| {
-            try self.finalizeCodeBlocks(c);
-            child = c.next;
-        }
-
+    fn finalizeCodeBlocks(self: *BlockParser, root: *Node) !void {
+        _ = self;
         // Trim trailing blank lines from INDENTED code blocks only
         // The spec says to remove trailing blank lines for indented code blocks
         // Fenced code blocks preserve all content including trailing blank lines
         // We can distinguish them: fenced code blocks have code_info set, indented don't
-        if (node.type == .code_block and node.code_info == null) {
-            // This is an indented code block - trim trailing blank lines
-            if (node.literal) |lit| {
-                // Find the last non-newline character
-                var last_content: usize = 0;
-                for (lit, 0..) |ch, i| {
-                    if (ch != '\n') {
-                        last_content = i + 1; // Position after this char
-                    }
+        var it = root.descendants();
+        while (it.next()) |node| {
+            if (node.type == .code_block and node.code_info == null) {
+                if (node.literal) |lit| {
+                    // Strip everything after the last non-newline character
+                    const last_content = if (std.mem.lastIndexOfNone(u8, lit, "\n")) |i| i + 1 else 0;
+                    node.literal = lit[0..last_content];
                 }
-                // Strip everything after the last content character
-                node.literal = lit[0..last_content];
             }
         }
     }

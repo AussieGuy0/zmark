@@ -18,87 +18,94 @@ pub const HtmlRenderer = struct {
     }
 
     pub fn render(self: *HtmlRenderer, root: *Node) ![]u8 {
-        try self.renderNode(root);
+        try self.renderTree(root);
         return self.buffer.toOwnedSlice(self.allocator);
     }
 
-    fn renderNode(self: *HtmlRenderer, node: *Node) !void {
+    /// Walks the tree iteratively (no recursion) so that deeply nested
+    /// documents can't overflow the stack.
+    fn renderTree(self: *HtmlRenderer, root: *Node) !void {
+        var node = root;
+        var entering = true;
+        while (true) {
+            if (entering) {
+                if (try self.enterNode(node)) {
+                    if (node.first_child) |c| {
+                        node = c;
+                        continue;
+                    }
+                    try self.exitNode(node);
+                }
+            } else {
+                try self.exitNode(node);
+            }
+
+            if (node == root) break;
+            if (node.next) |n| {
+                node = n;
+                entering = true;
+            } else {
+                node = node.parent.?;
+                entering = false;
+            }
+        }
+    }
+
+    const ParagraphMode = enum {
+        /// Render nothing at all
+        skip,
+        /// Only child of a tight list item: children only, no tags or newline
+        bare,
+        /// Direct child of a tight list item: children followed by a newline
+        tight,
+        /// <p>children</p>
+        normal,
+    };
+
+    fn paragraphMode(node: *Node) ParagraphMode {
+        const parent = node.parent;
+        const in_tight_item = if (parent) |p|
+            p.type == .list_item and
+                if (p.parent) |list| list.type == .list and list.list_data != null and list.list_data.?.tight else false
+        else
+            false;
+
+        if (in_tight_item and node.prev == null and node.next == null) return .bare;
+
+        // Check if paragraph is empty (only whitespace text nodes and breaks)
+        var has_content = false;
+        var child_check = node.first_child;
+        while (child_check) |c| : (child_check = c.next) {
+            if (c.type == .text) {
+                if (c.literal) |lit| {
+                    if (std.mem.indexOfNone(u8, lit, " \t\n\r") != null) has_content = true;
+                }
+            } else if (c.type != .softbreak and c.type != .linebreak) {
+                has_content = true;
+            }
+            if (has_content) break;
+        }
+
+        if (!has_content) return .skip;
+        return if (in_tight_item) .tight else .normal;
+    }
+
+    /// Emits the opening part of a node. Returns true if its children should
+    /// be rendered (followed by exitNode), false if the node is fully handled.
+    fn enterNode(self: *HtmlRenderer, node: *Node) !bool {
         switch (node.type) {
-            .document => {
-                var child = node.first_child;
-                while (child) |c| {
-                    try self.renderNode(c);
-                    child = c.next;
-                }
-            },
-            .paragraph => {
-                // Check if paragraph is empty (only whitespace text nodes and softbreaks)
-                var has_content = false;
-                var child_check = node.first_child;
-                while (child_check) |c| {
-                    if (c.type == .text) {
-                        if (c.literal) |lit| {
-                            // Check if there's any non-whitespace
-                            for (lit) |ch| {
-                                if (ch != ' ' and ch != '\t' and ch != '\n' and ch != '\r') {
-                                    has_content = true;
-                                    break;
-                                }
-                            }
-                        }
-                    } else if (c.type != .softbreak and c.type != .linebreak) {
-                        // Non-text, non-break node means there's content
-                        has_content = true;
-                    }
-                    if (has_content) break;
-                    child_check = c.next;
-                }
-
-                // Don't render empty paragraphs
-                if (!has_content) {
-                    return;
-                }
-
-                // Check if we're in a tight list - if so, don't render <p> tags
-                // BUT only if the paragraph is a direct child of the list item
-                // Paragraphs inside blockquotes, etc. should still get <p> tags
-                var in_tight_list = false;
-                if (node.parent) |direct_parent| {
-                    if (direct_parent.type == .list_item) {
-                        // Check if this list item's parent list is tight
-                        if (direct_parent.parent) |list| {
-                            if (list.type == .list and list.list_data != null) {
-                                if (list.list_data.?.tight) {
-                                    in_tight_list = true;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (!in_tight_list) {
-                    try self.buffer.appendSlice(self.allocator,"<p>");
-                }
-                var child = node.first_child;
-                while (child) |c| {
-                    try self.renderNode(c);
-                    child = c.next;
-                }
-                if (!in_tight_list) {
-                    try self.buffer.appendSlice(self.allocator,"</p>\n");
-                } else {
-                    try self.buffer.appendSlice(self.allocator,"\n");
-                }
+            .document => return true,
+            .paragraph => switch (paragraphMode(node)) {
+                .skip => return false,
+                .bare, .tight => return true,
+                .normal => {
+                    try self.buffer.appendSlice(self.allocator, "<p>");
+                    return true;
+                },
             },
             .heading => {
-                const level = node.heading_level;
-                try self.buffer.writer(self.allocator).print("<h{d}>", .{level});
-                var child = node.first_child;
-                while (child) |c| {
-                    try self.renderNode(c);
-                    child = c.next;
-                }
-                try self.buffer.writer(self.allocator).print("</h{d}>\n", .{level});
+                try self.buffer.writer(self.allocator).print("<h{d}>", .{node.heading_level});
+                return true;
             },
             .text => {
                 if (node.literal) |lit| {
@@ -106,10 +113,10 @@ pub const HtmlRenderer = struct {
                 }
             },
             .thematic_break => {
-                try self.buffer.appendSlice(self.allocator,"<hr />\n");
+                try self.buffer.appendSlice(self.allocator, "<hr />\n");
             },
             .code_block => {
-                try self.buffer.appendSlice(self.allocator,"<pre><code");
+                try self.buffer.appendSlice(self.allocator, "<pre><code");
                 if (node.code_info) |info| {
                     if (info.len > 0) {
                         // Extract first word for language class
@@ -125,29 +132,24 @@ pub const HtmlRenderer = struct {
                             lang = info[0..space_idx];
                         }
 
-                        try self.buffer.appendSlice(self.allocator," class=\"language-");
+                        try self.buffer.appendSlice(self.allocator, " class=\"language-");
                         try self.escapeHtml(lang);
-                        try self.buffer.appendSlice(self.allocator,"\"");
+                        try self.buffer.appendSlice(self.allocator, "\"");
                     }
                 }
-                try self.buffer.appendSlice(self.allocator,">");
+                try self.buffer.appendSlice(self.allocator, ">");
                 if (node.literal) |lit| {
                     try self.escapeHtml(lit);
                     // Code blocks always end with a newline
                     if (lit.len > 0) {
-                        try self.buffer.appendSlice(self.allocator,"\n");
+                        try self.buffer.appendSlice(self.allocator, "\n");
                     }
                 }
-                try self.buffer.appendSlice(self.allocator,"</code></pre>\n");
+                try self.buffer.appendSlice(self.allocator, "</code></pre>\n");
             },
             .block_quote => {
-                try self.buffer.appendSlice(self.allocator,"<blockquote>\n");
-                var child = node.first_child;
-                while (child) |c| {
-                    try self.renderNode(c);
-                    child = c.next;
-                }
-                try self.buffer.appendSlice(self.allocator,"</blockquote>\n");
+                try self.buffer.appendSlice(self.allocator, "<blockquote>\n");
+                return true;
             },
             .list => {
                 const list_data = node.list_data orelse return error.MissingListData;
@@ -155,122 +157,67 @@ pub const HtmlRenderer = struct {
                     if (list_data.start != 1) {
                         try self.buffer.writer(self.allocator).print("<ol start=\"{d}\">\n", .{list_data.start});
                     } else {
-                        try self.buffer.appendSlice(self.allocator,"<ol>\n");
+                        try self.buffer.appendSlice(self.allocator, "<ol>\n");
                     }
                 } else {
-                    try self.buffer.appendSlice(self.allocator,"<ul>\n");
+                    try self.buffer.appendSlice(self.allocator, "<ul>\n");
                 }
-
-                var child = node.first_child;
-                while (child) |c| {
-                    try self.renderNode(c);
-                    child = c.next;
-                }
-
-                if (list_data.type == .ordered) {
-                    try self.buffer.appendSlice(self.allocator,"</ol>\n");
-                } else {
-                    try self.buffer.appendSlice(self.allocator,"</ul>\n");
-                }
+                return true;
             },
             .list_item => {
-                // Check if parent list is tight
-                const is_tight = if (node.parent) |parent|
-                    if (parent.list_data) |ld| ld.tight else false
-                else
-                    false;
-
-                try self.buffer.appendSlice(self.allocator,"<li>");
-
-                var child = node.first_child;
-
-                // If tight list and single paragraph child, render paragraph contents without <p> tags
-                if (is_tight and child != null and child.?.type == .paragraph and child.?.next == null) {
-                    // Render paragraph's children directly
-                    var para_child = child.?.first_child;
-                    while (para_child) |pc| {
-                        try self.renderNode(pc);
-                        para_child = pc.next;
-                    }
-                } else {
-                    // Render all children normally
-                    while (child) |c| {
-                        try self.renderNode(c);
-                        child = c.next;
-                    }
-                }
-
-                try self.buffer.appendSlice(self.allocator,"</li>\n");
+                try self.buffer.appendSlice(self.allocator, "<li>");
+                return true;
             },
             .emph => {
-                try self.buffer.appendSlice(self.allocator,"<em>");
-                var child = node.first_child;
-                while (child) |c| {
-                    try self.renderNode(c);
-                    child = c.next;
-                }
-                try self.buffer.appendSlice(self.allocator,"</em>");
+                try self.buffer.appendSlice(self.allocator, "<em>");
+                return true;
             },
             .strong => {
-                try self.buffer.appendSlice(self.allocator,"<strong>");
-                var child = node.first_child;
-                while (child) |c| {
-                    try self.renderNode(c);
-                    child = c.next;
-                }
-                try self.buffer.appendSlice(self.allocator,"</strong>");
+                try self.buffer.appendSlice(self.allocator, "<strong>");
+                return true;
             },
             .link => {
-                try self.buffer.appendSlice(self.allocator,"<a href=\"");
+                try self.buffer.appendSlice(self.allocator, "<a href=\"");
                 if (node.link_url) |url| {
                     try self.encodeUrl(url);
                 }
-                try self.buffer.appendSlice(self.allocator,"\"");
+                try self.buffer.appendSlice(self.allocator, "\"");
                 if (node.link_title) |title| {
-                    try self.buffer.appendSlice(self.allocator," title=\"");
+                    try self.buffer.appendSlice(self.allocator, " title=\"");
                     try self.escapeHtml(title);
-                    try self.buffer.appendSlice(self.allocator,"\"");
+                    try self.buffer.appendSlice(self.allocator, "\"");
                 }
-                try self.buffer.appendSlice(self.allocator,">");
-                var child = node.first_child;
-                while (child) |c| {
-                    try self.renderNode(c);
-                    child = c.next;
-                }
-                try self.buffer.appendSlice(self.allocator,"</a>");
+                try self.buffer.appendSlice(self.allocator, ">");
+                return true;
             },
             .image => {
-                try self.buffer.appendSlice(self.allocator,"<img src=\"");
+                try self.buffer.appendSlice(self.allocator, "<img src=\"");
                 if (node.link_url) |url| {
                     try self.encodeUrl(url);
                 }
-                try self.buffer.appendSlice(self.allocator,"\" alt=\"");
+                try self.buffer.appendSlice(self.allocator, "\" alt=\"");
                 // Render alt text from children (as plain text, not HTML)
-                var child = node.first_child;
-                while (child) |c| {
-                    try self.renderAltText(c);
-                    child = c.next;
-                }
-                try self.buffer.appendSlice(self.allocator,"\"");
+                try self.renderAltText(node);
+                try self.buffer.appendSlice(self.allocator, "\"");
                 if (node.link_title) |title| {
-                    try self.buffer.appendSlice(self.allocator," title=\"");
+                    try self.buffer.appendSlice(self.allocator, " title=\"");
                     try self.escapeHtml(title);
-                    try self.buffer.appendSlice(self.allocator,"\"");
+                    try self.buffer.appendSlice(self.allocator, "\"");
                 }
-                try self.buffer.appendSlice(self.allocator," />");
+                try self.buffer.appendSlice(self.allocator, " />");
             },
             .code => {
-                try self.buffer.appendSlice(self.allocator,"<code>");
+                try self.buffer.appendSlice(self.allocator, "<code>");
                 if (node.literal) |lit| {
                     try self.escapeHtml(lit);
                 }
-                try self.buffer.appendSlice(self.allocator,"</code>");
+                try self.buffer.appendSlice(self.allocator, "</code>");
             },
             .linebreak => {
-                try self.buffer.appendSlice(self.allocator,"<br />\n");
+                try self.buffer.appendSlice(self.allocator, "<br />\n");
             },
             .softbreak => {
-                try self.buffer.appendSlice(self.allocator,"\n");
+                try self.buffer.appendSlice(self.allocator, "\n");
             },
             .html_block => {
                 if (node.literal) |lit| {
@@ -284,6 +231,29 @@ pub const HtmlRenderer = struct {
                     try self.buffer.appendSlice(self.allocator, lit);
                 }
             },
+        }
+        return false;
+    }
+
+    /// Emits the closing part of a node whose enterNode returned true.
+    fn exitNode(self: *HtmlRenderer, node: *Node) !void {
+        switch (node.type) {
+            .paragraph => switch (paragraphMode(node)) {
+                .skip, .bare => {},
+                .tight => try self.buffer.appendSlice(self.allocator, "\n"),
+                .normal => try self.buffer.appendSlice(self.allocator, "</p>\n"),
+            },
+            .heading => try self.buffer.writer(self.allocator).print("</h{d}>\n", .{node.heading_level}),
+            .block_quote => try self.buffer.appendSlice(self.allocator, "</blockquote>\n"),
+            .list => {
+                const list_data = node.list_data orelse return error.MissingListData;
+                try self.buffer.appendSlice(self.allocator, if (list_data.type == .ordered) "</ol>\n" else "</ul>\n");
+            },
+            .list_item => try self.buffer.appendSlice(self.allocator, "</li>\n"),
+            .emph => try self.buffer.appendSlice(self.allocator, "</em>"),
+            .strong => try self.buffer.appendSlice(self.allocator, "</strong>"),
+            .link => try self.buffer.appendSlice(self.allocator, "</a>"),
+            else => {},
         }
     }
 
@@ -321,39 +291,21 @@ pub const HtmlRenderer = struct {
         }
     }
 
-    fn renderAltText(self: *HtmlRenderer, node: *Node) !void {
-        // Render alt text as plain text (recursively for nested elements)
-        switch (node.type) {
-            .text => {
-                if (node.literal) |lit| {
-                    try self.escapeHtml(lit);
-                }
-            },
-            .code => {
-                if (node.literal) |lit| {
-                    try self.escapeHtml(lit);
-                }
-            },
-            .linebreak, .softbreak => {
-                try self.buffer.append(self.allocator,' ');
-            },
-            .emph, .strong, .link => {
-                // For nested elements, just render their children as text
-                var child = node.first_child;
-                while (child) |c| {
-                    try self.renderAltText(c);
-                    child = c.next;
-                }
-            },
-            .image => {
-                // Nested images shouldn't happen, but if they do, render their alt text
-                var child = node.first_child;
-                while (child) |c| {
-                    try self.renderAltText(c);
-                    child = c.next;
-                }
-            },
-            else => {},
+    /// Renders the plain-text alt text of an image's descendants, iteratively.
+    fn renderAltText(self: *HtmlRenderer, image: *Node) !void {
+        var it = image.descendants();
+        while (it.next()) |node| {
+            switch (node.type) {
+                .text, .code => {
+                    if (node.literal) |lit| {
+                        try self.escapeHtml(lit);
+                    }
+                },
+                .linebreak, .softbreak => {
+                    try self.buffer.append(self.allocator, ' ');
+                },
+                else => {},
+            }
         }
     }
 };

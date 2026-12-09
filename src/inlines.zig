@@ -23,24 +23,22 @@ pub const InlineParser = struct {
     }
 
     pub fn processInlines(self: *InlineParser, root: *Node) !void {
-        try self.processNode(root);
-    }
+        // Collect the text-containing blocks first (iteratively, so deep
+        // nesting can't overflow the stack), then parse their inlines.
+        // Parsing replaces their children, so it can't be done mid-walk.
+        var blocks: std.ArrayList(*Node) = .{};
+        defer blocks.deinit(self.allocator);
 
-    fn processNode(self: *InlineParser, node: *Node) !void {
-        // Process children first
-        var child = node.first_child;
-        while (child) |c| {
-            const next = c.next;
-            try self.processNode(c);
-            child = next;
+        var it = root.descendants();
+        while (it.next()) |node| {
+            switch (node.type) {
+                .paragraph, .heading => try blocks.append(self.allocator, node),
+                else => {},
+            }
         }
 
-        // Parse inlines in text-containing blocks
-        switch (node.type) {
-            .paragraph, .heading => {
-                try self.parseInlineContent(node);
-            },
-            else => {},
+        for (blocks.items) |node| {
+            try self.parseInlineContent(node);
         }
     }
 
@@ -1202,10 +1200,9 @@ pub const InlineParser = struct {
     fn containsLink(node: *Node) bool {
         if (node.type == .link) return true;
 
-        var child = node.first_child;
-        while (child) |c| {
-            if (containsLink(c)) return true;
-            child = c.next;
+        var it = node.descendants();
+        while (it.next()) |d| {
+            if (d.type == .link) return true;
         }
         return false;
     }
