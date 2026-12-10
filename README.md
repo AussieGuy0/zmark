@@ -67,25 +67,6 @@ and `...` an ellipsis. Backslash-escaped characters are left alone.
 var parser = try zmark.Parser.initWithOptions(allocator, .{ .smart = true });
 ```
 
-#### kramdown compatibility
-
-Two options make the block structure closer to
-[kramdown](https://kramdown.gettalong.org/)'s, for renderers that want its
-output (as [hyde](https://github.com/AussieGuy0/hyde) does):
-
-- `keep_spaces`: the spaces at the start and end of a paragraph's lines are
-  kept in its text, instead of dropped. Only the two spaces of a hard line
-  break go.
-- `html_to_close_tag`: an HTML block that starts with an element runs to that
-  element's closing tag, across blank lines, and a line starting with a
-  span-level element (`<img>`, `<a>`, `<span>`, ...) starts a paragraph.
-
-```zig
-var parser = try zmark.Parser.initWithOptions(allocator, .{ .keep_spaces = true, .html_to_close_tag = true });
-```
-
-Both are off by default, and the CommonMark spec tests run without them.
-
 #### Raw HTML and unsafe links
 
 Like cmark, the renderer is safe by default: raw HTML is replaced with

@@ -24,13 +24,6 @@ pub const BlockParser = struct {
     fence_indent: usize,
     in_html_block: bool,
     html_block_type: u8,
-    /// Options (see parser.Options).
-    keep_spaces: bool = false,
-    html_to_close_tag: bool = false,
-    /// For an HTML block that runs to its closing tag: the element and
-    /// how deeply it is nested.
-    html_element: []const u8 = "",
-    html_depth: isize = 0,
     refmap: std.StringHashMap(RefDef),
     // State for tracking partial link reference definitions
     partial_refdef: ?PartialRefDef,
@@ -292,7 +285,6 @@ pub const BlockParser = struct {
             }
             // If we're closing an HTML block, update the flag
             if (self.tip.type == .html_block and self.in_html_block) {
-                if (self.html_block_type == 8 and is_blank) break;
                 self.in_html_block = false;
             }
             self.tip = self.tip.parent.?;
@@ -1103,12 +1095,8 @@ pub const BlockParser = struct {
 
         // The paragraph's raw text is its lines joined with newlines; the
         // inline parser turns it into child nodes
-        // (Trim leading but preserve trailing spaces). With keep_spaces, only
-        // the first line is trimmed, and later ones keep their indentation.
-        const continuing = self.tip.literal != null or (self.literal_node == self.tip and self.literal_lines > 0);
-        if (self.keep_spaces and continuing) {
-            try self.appendLiteralLine(self.tip, self.current_line_remaining);
-        } else try self.appendLiteralLine(self.tip, utils.trimLeft(line));
+        // (Trim leading but preserve trailing spaces)
+        try self.appendLiteralLine(self.tip, utils.trimLeft(line));
     }
 
     fn addToCodeBlock(self: *BlockParser, line: []const u8) !void {
@@ -1485,17 +1473,7 @@ pub const BlockParser = struct {
         if (line.len == 0 or line[0] != '<') return false;
 
         // Detect HTML block type using stripped line
-        var html_type = detectHtmlBlockType(line);
-        if (self.html_to_close_tag and (html_type == 6 or html_type == 7 or html_type == 0)) {
-            html_type = 0;
-            if (elementName(line)) |name| {
-                if (!isSpanElement(name)) {
-                    html_type = 8;
-                    self.html_element = name;
-                    self.html_depth = 0;
-                }
-            }
-        }
+        const html_type = detectHtmlBlockType(line);
         if (html_type == 0) return false;
 
         // Type 7 HTML blocks cannot interrupt a paragraph
@@ -1527,62 +1505,6 @@ pub const BlockParser = struct {
         }
 
         return true;
-    }
-
-    /// The element name of a line starting with `<name` or `</name`.
-    fn elementName(line: []const u8) ?[]const u8 {
-        var i: usize = 1;
-        if (i < line.len and line[i] == '/') i += 1;
-        const start = i;
-        if (i >= line.len or !std.ascii.isAlphabetic(line[i])) return null;
-        while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '-' or line[i] == ':')) i += 1;
-        if (i < line.len and !(line[i] == ' ' or line[i] == '\t' or line[i] == '>' or line[i] == '/' or line[i] == '\n' or line[i] == '\r')) return null;
-        return line[start..i];
-    }
-
-    /// kramdown's span-level and body-less elements, which start a
-    /// paragraph instead of an HTML block.
-    fn isSpanElement(name: []const u8) bool {
-        const span = [_][]const u8{
-            "a",    "abbr", "acronym", "b",     "big",    "bdo",   "br",   "button", "cite", "code", "del",
-            "dfn",  "em",   "i",       "img",   "input",  "ins",   "kbd",  "label",  "mark", "option", "q",
-            "rb",   "rbc",  "rp",      "rt",    "rtc",    "ruby",  "samp", "select", "small", "span", "strong",
-            "sub",  "sup",  "time",    "tt",    "u",      "var",
-        };
-        for (span) |t| if (std.ascii.eqlIgnoreCase(t, name)) return true;
-        return false;
-    }
-
-    fn isVoidElement(name: []const u8) bool {
-        const void_elements = [_][]const u8{ "area", "base", "br", "col", "command", "embed", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr" };
-        for (void_elements) |t| if (std.ascii.eqlIgnoreCase(t, name)) return true;
-        return false;
-    }
-
-    /// Opening minus closing tags of `name` on a line (void and
-    /// self-closed elements don't open anything).
-    fn elementDepthChange(line: []const u8, name: []const u8) isize {
-        if (isVoidElement(name)) return 0;
-        var depth: isize = 0;
-        var i: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, line, i, '<')) |lt| {
-            i = lt + 1;
-            const closing = i < line.len and line[i] == '/';
-            const ns = if (closing) i + 1 else i;
-            if (ns + name.len > line.len or !std.ascii.eqlIgnoreCase(line[ns .. ns + name.len], name)) continue;
-            const after = ns + name.len;
-            if (after < line.len and (std.ascii.isAlphanumeric(line[after]) or line[after] == '-')) continue;
-            if (closing) {
-                depth -= 1;
-                continue;
-            }
-            const gt = std.mem.indexOfScalarPos(u8, line, after, '>') orelse {
-                depth += 1;
-                continue;
-            };
-            if (line[gt - 1] != '/') depth += 1;
-        }
-        return depth;
     }
 
     fn detectHtmlBlockType(line: []const u8) u8 {
@@ -1870,11 +1792,6 @@ pub const BlockParser = struct {
             7 => {
                 // Type 7 ends on blank line
                 return utils.isBlankLine(line);
-            },
-            8 => {
-                // Ends on the line that closes the element
-                self.html_depth += elementDepthChange(line, self.html_element);
-                return self.html_depth <= 0;
             },
             else => return false,
         }
