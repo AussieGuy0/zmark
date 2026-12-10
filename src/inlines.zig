@@ -12,6 +12,8 @@ pub const InlineParser = struct {
     refmap: *const std.StringHashMap(RefDef),
     // Smart punctuation (curly quotes, dashes, ellipses)
     smart: bool = false,
+    // Keep spaces around line ends (see parser.Options.keep_spaces)
+    keep_spaces: bool = false,
 
     const left_single_quote = "\u{2018}";
     const right_single_quote = "\u{2019}";
@@ -790,6 +792,16 @@ pub const InlineParser = struct {
         var text_end = nl;
         while (text_end > s.text_start and text[text_end - 1] == ' ') text_end -= 1;
         const hard = nl - text_end >= 2;
+
+        if (self.keep_spaces) {
+            // Only the two spaces of a hard break go; the next line keeps
+            // its indentation.
+            const end = if (hard) nl - 2 else nl;
+            try self.flushText(s, end);
+            const br = try Node.create(self.arena_allocator, if (hard) .linebreak else .softbreak);
+            try self.emitNode(s, br, end, nl + 1);
+            return;
+        }
 
         try self.flushText(s, text_end);
         const br = try Node.create(self.arena_allocator, if (hard) .linebreak else .softbreak);

@@ -16,6 +16,15 @@ pub const Options = struct {
     /// curly quotes, `--` and `---` become en and em dashes, and `...`
     /// becomes an ellipsis.
     smart: bool = false,
+    /// Keep the spaces at the start and end of a paragraph's lines (but
+    /// for the two of a hard line break), as kramdown does, instead of
+    /// dropping them.
+    keep_spaces: bool = false,
+    /// An HTML block that starts with an element runs to that element's
+    /// closing tag, across blank lines, and a line starting with a
+    /// span-level element (`<img>`, `<a>`, ...) starts a paragraph, as in
+    /// kramdown.
+    html_to_close_tag: bool = false,
 };
 
 pub const Parser = struct {
@@ -51,6 +60,8 @@ pub const Parser = struct {
         const arena_allocator = self.arena.allocator();
         var block_parser = try BlockParser.init(self.allocator, arena_allocator, self.root);
         defer block_parser.deinit();
+        block_parser.keep_spaces = self.options.keep_spaces;
+        block_parser.html_to_close_tag = self.options.html_to_close_tag;
 
         // A UTF-8 byte order mark at the start isn't content
         const unmarked = if (std.mem.startsWith(u8, input, "\u{FEFF}")) input[3..] else input;
@@ -66,6 +77,7 @@ pub const Parser = struct {
         // Parse inline content
         var inline_parser = InlineParser.init(self.allocator, arena_allocator, &block_parser.refmap);
         inline_parser.smart = self.options.smart;
+        inline_parser.keep_spaces = self.options.keep_spaces;
         try inline_parser.processInlines(self.root);
 
         return self.root;
@@ -112,6 +124,44 @@ test "smart punctuation" {
     const out = try renderer.render(try parser.parse("'a' -- b..."));
     defer allocator.free(out);
     try std.testing.expectEqualStrings("<p>'a' -- b...</p>\n", out);
+}
+
+fn renderWith(allocator: std.mem.Allocator, options: Options, input: []const u8) ![]u8 {
+    var parser = try Parser.initWithOptions(allocator, options);
+    defer parser.deinit();
+    var renderer = try html.HtmlRenderer.initWithOptions(allocator, .{ .unsafe = true });
+    defer renderer.deinit();
+    return renderer.render(try parser.parse(input));
+}
+
+test "keep_spaces" {
+    const allocator = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "a \n  b", "<p>a \n  b</p>\n" },
+        .{ "a   \nb", "<p>a <br />\nb</p>\n" },
+        .{ "- a\n  b\n    c", "<ul>\n<li>a\nb\n  c</li>\n</ul>\n" },
+    };
+    for (cases) |c| {
+        const out = try renderWith(allocator, .{ .keep_spaces = true }, c[0]);
+        defer allocator.free(out);
+        try std.testing.expectEqualStrings(c[1], out);
+    }
+}
+
+test "html_to_close_tag" {
+    const allocator = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        // Blank lines don't end the block; the closing tag does.
+        .{ "<div>\na\n\nb\n</div>\nc", "<div>\na\n\nb\n</div>\n<p>c</p>\n" },
+        .{ "<div><div>\n</div>\n\nx\n</div>", "<div><div>\n</div>\n\nx\n</div>\n" },
+        // Span-level elements start paragraphs.
+        .{ "<img src=\"x\">", "<p><img src=\"x\"></p>\n" },
+    };
+    for (cases) |c| {
+        const out = try renderWith(allocator, .{ .html_to_close_tag = true }, c[0]);
+        defer allocator.free(out);
+        try std.testing.expectEqualStrings(c[1], out);
+    }
 }
 
 test {
