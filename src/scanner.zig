@@ -84,10 +84,7 @@ pub fn isWhitespace(ch: u8) bool {
 
 pub fn isAsciiPunctuation(ch: u8) bool {
     return switch (ch) {
-        '!', '"', '#', '$', '%', '&', '\'', '(', ')', '*',
-        '+', ',', '-', '.', '/', ':', ';', '<', '=', '>',
-        '?', '@', '[', '\\', ']', '^', '_', '`', '{', '|',
-        '}', '~' => true,
+        '!', '"', '#', '$', '%', '&', '\'', '(', ')', '*', '+', ',', '-', '.', '/', ':', ';', '<', '=', '>', '?', '@', '[', '\\', ']', '^', '_', '`', '{', '|', '}', '~' => true,
         else => false,
     };
 }
@@ -98,8 +95,8 @@ pub fn isDigit(ch: u8) bool {
 
 pub fn isHexDigit(ch: u8) bool {
     return (ch >= '0' and ch <= '9') or
-           (ch >= 'a' and ch <= 'f') or
-           (ch >= 'A' and ch <= 'F');
+        (ch >= 'a' and ch <= 'f') or
+        (ch >= 'A' and ch <= 'F');
 }
 
 pub fn isAlpha(ch: u8) bool {

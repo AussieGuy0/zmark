@@ -579,7 +579,7 @@ pub const BlockParser = struct {
         if (self.ws_last_tab) |tab| {
             if (tab >= offset) {
                 // Tabs ahead: their widths depend on the column
-                return utils.calculateIndentationFrom(line[offset..tab + 1], column) + (end - tab - 1);
+                return utils.calculateIndentationFrom(line[offset .. tab + 1], column) + (end - tab - 1);
             }
         }
         return end - offset;
@@ -1512,7 +1512,8 @@ pub const BlockParser = struct {
 
         // Type 1: <script, <pre, <style, <textarea (case-insensitive)
         if (startsWithTag(line, "script") or startsWithTag(line, "pre") or
-            startsWithTag(line, "style") or startsWithTag(line, "textarea")) {
+            startsWithTag(line, "style") or startsWithTag(line, "textarea"))
+        {
             return 1;
         }
 
@@ -1538,14 +1539,15 @@ pub const BlockParser = struct {
 
         // Type 6: Block-level tags (simplified check)
         const block_tags = [_][]const u8{
-            "address", "article", "aside", "base", "basefont", "blockquote", "body",
-            "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir",
-            "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
-            "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header",
-            "hr", "html", "iframe", "legend", "li", "link", "main", "menu", "menuitem",
-            "nav", "noframes", "ol", "optgroup", "option", "p", "param", "section",
-            "source", "summary", "table", "tbody", "td", "tfoot", "th", "thead",
-            "title", "tr", "track", "ul",
+            "address", "article",  "aside",   "base",     "basefont", "blockquote", "body",
+            "caption", "center",   "col",     "colgroup", "dd",       "details",    "dialog",
+            "dir",     "div",      "dl",      "dt",       "fieldset", "figcaption", "figure",
+            "footer",  "form",     "frame",   "frameset", "h1",       "h2",         "h3",
+            "h4",      "h5",       "h6",      "head",     "header",   "hr",         "html",
+            "iframe",  "legend",   "li",      "link",     "main",     "menu",       "menuitem",
+            "nav",     "noframes", "ol",      "optgroup", "option",   "p",          "param",
+            "section", "source",   "summary", "table",    "tbody",    "td",         "tfoot",
+            "th",      "thead",    "title",   "tr",       "track",    "ul",
         };
 
         for (block_tags) |tag| {
@@ -1703,8 +1705,9 @@ pub const BlockParser = struct {
                     // Unquoted value - must not contain space, tab, newline, ", ', =, <, >, or `
                     const val_start = i;
                     while (i < line.len and line[i] != ' ' and line[i] != '\t' and line[i] != '\n' and
-                           line[i] != '>' and line[i] != '"' and line[i] != '\'' and
-                           line[i] != '=' and line[i] != '<' and line[i] != '`') : (i += 1) {}
+                        line[i] != '>' and line[i] != '"' and line[i] != '\'' and
+                        line[i] != '=' and line[i] != '<' and line[i] != '`') : (i += 1)
+                    {}
                     // Must have at least one character
                     if (i == val_start) return false;
                 }
@@ -1723,7 +1726,7 @@ pub const BlockParser = struct {
     }
 
     fn startsWithTag(line: []const u8, tag: []const u8) bool {
-        if (line.len < tag.len + 1) return false;  // Need at least <tag
+        if (line.len < tag.len + 1) return false; // Need at least <tag
         if (line[0] != '<') return false;
 
         var i: usize = 1;
@@ -1765,9 +1768,9 @@ pub const BlockParser = struct {
                 const lower = std.ascii.allocLowerString(self.allocator, line) catch return false;
                 defer self.allocator.free(lower);
                 return std.mem.indexOf(u8, lower, "</script>") != null or
-                       std.mem.indexOf(u8, lower, "</pre>") != null or
-                       std.mem.indexOf(u8, lower, "</style>") != null or
-                       std.mem.indexOf(u8, lower, "</textarea>") != null;
+                    std.mem.indexOf(u8, lower, "</pre>") != null or
+                    std.mem.indexOf(u8, lower, "</style>") != null or
+                    std.mem.indexOf(u8, lower, "</textarea>") != null;
             },
             2 => {
                 // Ends when we see -->
@@ -1840,7 +1843,7 @@ pub const BlockParser = struct {
         }
 
         // Extract label (i now points one past the closing ])
-        const label = line[1..i-1];
+        const label = line[1 .. i - 1];
         if (label.len == 0) return false;
 
         // Must be followed by :

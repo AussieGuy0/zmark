@@ -103,7 +103,7 @@ pub const Node = struct {
     };
 
     pub fn isBlock(t: NodeType) bool {
-        return @intFromEnum(t) <= @intFromEnum(NodeType.thematic_break);
+        return @backingInt(t) <= @backingInt(NodeType.thematic_break);
     }
 
     /// Creates a node. Block, link and image nodes get their attributes in
@@ -241,29 +241,24 @@ pub const Node = struct {
     pub fn canContain(self: *Node, child_type: NodeType) bool {
         return switch (self.type) {
             .document => switch (child_type) {
-                .block_quote, .list, .code_block, .html_block,
-                .paragraph, .heading, .thematic_break => true,
+                .block_quote, .list, .code_block, .html_block, .paragraph, .heading, .thematic_break => true,
                 else => false,
             },
             .block_quote => switch (child_type) {
-                .block_quote, .list, .code_block, .html_block,
-                .paragraph, .heading, .thematic_break => true,
+                .block_quote, .list, .code_block, .html_block, .paragraph, .heading, .thematic_break => true,
                 else => false,
             },
             .list => child_type == .list_item,
             .list_item => switch (child_type) {
-                .block_quote, .list, .code_block, .html_block,
-                .paragraph, .heading, .thematic_break => true,
+                .block_quote, .list, .code_block, .html_block, .paragraph, .heading, .thematic_break => true,
                 else => false,
             },
             .paragraph, .heading => switch (child_type) {
-                .text, .softbreak, .linebreak, .code, .html_inline,
-                .emph, .strong, .link, .image => true,
+                .text, .softbreak, .linebreak, .code, .html_inline, .emph, .strong, .link, .image => true,
                 else => false,
             },
             .emph, .strong, .link, .image => switch (child_type) {
-                .text, .softbreak, .linebreak, .code, .html_inline,
-                .emph, .strong, .link, .image => true,
+                .text, .softbreak, .linebreak, .code, .html_inline, .emph, .strong, .link, .image => true,
                 else => false,
             },
             else => false,

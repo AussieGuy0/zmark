@@ -8,6 +8,10 @@ pub const Options = struct {
     /// default raw HTML is replaced with a comment and dangerous URLs are
     /// dropped, as cmark does, so untrusted input can't inject script.
     unsafe: bool = false,
+    /// Give each heading an `id` made from its text, as GitHub does:
+    /// lowercased, with spaces as `-` and punctuation dropped. Repeated ids
+    /// get `-1`, `-2`, ... appended.
+    heading_ids: bool = false,
 };
 
 pub const HtmlRenderer = struct {
@@ -16,6 +20,8 @@ pub const HtmlRenderer = struct {
     options: Options,
     // Where renderToWriter sends output whenever the buffer fills up
     sink: ?*std.Io.Writer = null,
+    // Heading ids used so far, with how many times each was repeated
+    ids: std.StringHashMapUnmanaged(u32) = .empty,
 
     /// A renderer with default (safe) options.
     pub fn init(allocator: std.mem.Allocator) !HtmlRenderer {
@@ -32,6 +38,9 @@ pub const HtmlRenderer = struct {
 
     pub fn deinit(self: *HtmlRenderer) void {
         self.buffer.deinit(self.allocator);
+        var it = self.ids.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.ids.deinit(self.allocator);
     }
 
     pub fn render(self: *HtmlRenderer, root: *Node) ![]u8 {
@@ -142,7 +151,13 @@ pub const HtmlRenderer = struct {
                 },
             },
             .heading => {
-                try self.buffer.print(self.allocator, "<h{d}>", .{node.blk().heading_level});
+                try self.buffer.print(self.allocator, "<h{d}", .{node.blk().heading_level});
+                if (self.options.heading_ids) {
+                    try self.buffer.appendSlice(self.allocator, " id=\"");
+                    try self.writeHeadingId(node);
+                    try self.buffer.append(self.allocator, '"');
+                }
+                try self.buffer.append(self.allocator, '>');
                 return true;
             },
             .text => {
@@ -315,11 +330,11 @@ pub const HtmlRenderer = struct {
     fn escapeHtml(self: *HtmlRenderer, s: []const u8) !void {
         for (s) |ch| {
             switch (ch) {
-                '&' => try self.buffer.appendSlice(self.allocator,"&amp;"),
-                '<' => try self.buffer.appendSlice(self.allocator,"&lt;"),
-                '>' => try self.buffer.appendSlice(self.allocator,"&gt;"),
-                '"' => try self.buffer.appendSlice(self.allocator,"&quot;"),
-                else => try self.buffer.append(self.allocator,ch),
+                '&' => try self.buffer.appendSlice(self.allocator, "&amp;"),
+                '<' => try self.buffer.appendSlice(self.allocator, "&lt;"),
+                '>' => try self.buffer.appendSlice(self.allocator, "&gt;"),
+                '"' => try self.buffer.appendSlice(self.allocator, "&quot;"),
+                else => try self.buffer.append(self.allocator, ch),
             }
         }
     }
@@ -328,25 +343,46 @@ pub const HtmlRenderer = struct {
         for (s) |ch| {
             // HTML special characters use HTML entities in href attribute
             if (ch == '&') {
-                try self.buffer.appendSlice(self.allocator,"&amp;");
+                try self.buffer.appendSlice(self.allocator, "&amp;");
             } else if (ch >= 0x80 or // Non-ASCII (UTF-8 continuation bytes)
-                       ch <= 0x20 or // Control chars and space
-                       ch == '<' or ch == '>' or ch == '"' or ch == '\\' or
-                       ch == '[' or ch == ']' or
-                       ch == '{' or ch == '}' or ch == '|' or ch == '^' or ch == '`')
+                ch <= 0x20 or // Control chars and space
+                ch == '<' or ch == '>' or ch == '"' or ch == '\\' or
+                ch == '[' or ch == ']' or
+                ch == '{' or ch == '}' or ch == '|' or ch == '^' or ch == '`')
             {
                 // Percent-encode other special chars
                 const hex = "0123456789ABCDEF";
-                try self.buffer.append(self.allocator,'%');
-                try self.buffer.append(self.allocator,hex[ch >> 4]);
-                try self.buffer.append(self.allocator,hex[ch & 0x0F]);
+                try self.buffer.append(self.allocator, '%');
+                try self.buffer.append(self.allocator, hex[ch >> 4]);
+                try self.buffer.append(self.allocator, hex[ch & 0x0F]);
             } else {
-                try self.buffer.append(self.allocator,ch);
+                try self.buffer.append(self.allocator, ch);
             }
         }
     }
 
     /// Renders the plain-text alt text of an image's descendants, iteratively.
+    fn writeHeadingId(self: *HtmlRenderer, heading: *Node) !void {
+        var slug: std.ArrayList(u8) = .empty;
+        defer slug.deinit(self.allocator);
+        var it = heading.descendants();
+        while (it.next()) |node| switch (node.type) {
+            .text, .code => try appendSlug(self.allocator, &slug, node.literal orelse ""),
+            .softbreak, .linebreak => try slug.append(self.allocator, '-'),
+            else => {},
+        };
+        const gop = try self.ids.getOrPut(self.allocator, slug.items);
+        if (gop.found_existing) {
+            gop.value_ptr.* += 1;
+            try self.escapeHtml(slug.items);
+            try self.buffer.print(self.allocator, "-{d}", .{gop.value_ptr.*});
+            return;
+        }
+        gop.key_ptr.* = try self.allocator.dupe(u8, slug.items);
+        gop.value_ptr.* = 0;
+        try self.escapeHtml(slug.items);
+    }
+
     fn renderAltText(self: *HtmlRenderer, image: *Node) !void {
         var it = image.descendants();
         while (it.next()) |node| {
@@ -364,6 +400,36 @@ pub const HtmlRenderer = struct {
         }
     }
 };
+
+/// Add `text` to a GitHub-style heading slug: ASCII letters lowercased,
+/// letters, digits, `-` and `_` kept, spaces as `-`, and other ASCII
+/// punctuation and common Unicode punctuation (curly quotes, dashes, ...)
+/// dropped. Other non-ASCII characters are kept as they are.
+fn appendSlug(allocator: std.mem.Allocator, slug: *std.ArrayList(u8), text: []const u8) !void {
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c < 0x80) {
+            if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_') {
+                try slug.append(allocator, std.ascii.toLower(c));
+            } else if (c == ' ' or c == '\t') {
+                try slug.append(allocator, '-');
+            }
+            i += 1;
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+        const end = @min(text.len, i + len);
+        const cp = std.unicode.utf8Decode(text[i..end]) catch {
+            i = end;
+            continue;
+        };
+        const punctuation = (cp >= 0xA0 and cp <= 0xBF) or cp == 0xD7 or cp == 0xF7 or
+            (cp >= 0x2000 and cp <= 0x206F) or (cp >= 0x3000 and cp <= 0x303F);
+        if (!punctuation) try slug.appendSlice(allocator, text[i..end]);
+        i = end;
+    }
+}
 
 /// Whether a URL uses a scheme that can run script or reach local files:
 /// `javascript:`, `vbscript:`, `file:`, or `data:` other than PNG, GIF,
@@ -456,4 +522,21 @@ test "html renderer basic" {
     defer allocator.free(html);
 
     try std.testing.expectEqualStrings("<p>Hello World</p>\n", html);
+}
+
+test "heading ids" {
+    const allocator = std.testing.allocator;
+    var parser = try @import("parser.zig").Parser.initWithOptions(allocator, .{ .smart = true });
+    defer parser.deinit();
+    const doc = try parser.parse("# Hello, World!\n## Hello World\n## Hello `World`\n### How I'm learning *Clojure* in 2024\n## Left Shift (<<)\n");
+    const html = try renderWith(.{ .heading_ids = true }, doc);
+    defer allocator.free(html);
+    try std.testing.expectEqualStrings(
+        \\<h1 id="hello-world">Hello, World!</h1>
+        \\<h2 id="hello-world-1">Hello World</h2>
+        \\<h2 id="hello-world-2">Hello <code>World</code></h2>
+        \\<h3 id="how-im-learning-clojure-in-2024">How I’m learning <em>Clojure</em> in 2024</h3>
+        \\<h2 id="left-shift-">Left Shift (&lt;&lt;)</h2>
+        \\
+    , html);
 }

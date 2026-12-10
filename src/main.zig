@@ -19,6 +19,7 @@ pub fn main(init: std.process.Init) !void {
 
     var unsafe_mode = false;
     var smart_mode = false;
+    var heading_ids = false;
     var format: Format = .html;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "-t") or std.mem.eql(u8, arg, "--to")) {
@@ -32,6 +33,8 @@ pub fn main(init: std.process.Init) !void {
             unsafe_mode = true;
         } else if (std.mem.eql(u8, arg, "--smart")) {
             smart_mode = true;
+        } else if (std.mem.eql(u8, arg, "--heading-ids")) {
+            heading_ids = true;
         } else if (std.mem.eql(u8, arg, "--help")) {
             try printHelp(io);
             return;
@@ -57,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_writer.interface;
     switch (format) {
         .html => {
-            var renderer = try HtmlRenderer.initWithOptions(allocator, .{ .unsafe = unsafe_mode });
+            var renderer = try HtmlRenderer.initWithOptions(allocator, .{ .unsafe = unsafe_mode, .heading_ids = heading_ids });
             defer renderer.deinit();
             try renderer.renderToWriter(ast, out);
         },
@@ -116,6 +119,8 @@ fn printHelp(io: std.Io) !void {
         \\             Output format: html (default) or commonmark
         \\  --smart    Use smart punctuation: curly quotes, en/em dashes
         \\             for -- and ---, and an ellipsis for ...
+        \\  --heading-ids
+        \\             Give headings GitHub-style ids, e.g. <h2 id="intro">
         \\
         \\Reads markdown from stdin and writes the output to stdout.
         \\

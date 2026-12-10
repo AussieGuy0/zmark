@@ -120,7 +120,6 @@ pub const InlineParser = struct {
     // Limit on nested parentheses in a link destination (as cmark does)
     const max_link_paren_depth = 32;
 
-
     // Check if a character is Unicode whitespace
     // Unicode whitespace: Zs category, tab, line feed, form feed, carriage return
     fn isUnicodeWhitespace(ch: u8) bool {
@@ -175,7 +174,7 @@ pub const InlineParser = struct {
             (codepoint >= 0x2580 and codepoint <= 0x259F) or // Block elements
             (codepoint >= 0x25A0 and codepoint <= 0x25FF) or // Geometric shapes
             (codepoint >= 0x2600 and codepoint <= 0x26FF) or // Miscellaneous symbols
-            (codepoint >= 0x2700 and codepoint <= 0x27BF))   // Dingbats
+            (codepoint >= 0x2700 and codepoint <= 0x27BF)) // Dingbats
         {
             return true;
         }
@@ -196,7 +195,7 @@ pub const InlineParser = struct {
         const byte_len = std.unicode.utf8ByteSequenceLength(text[pos]) catch return null;
         if (pos + byte_len > text.len) return null;
 
-        return std.unicode.utf8Decode(text[pos..pos+byte_len]) catch null;
+        return std.unicode.utf8Decode(text[pos .. pos + byte_len]) catch null;
     }
 
     // Get the Unicode codepoint before a position (returns null if at start or on error)
@@ -858,11 +857,13 @@ pub const InlineParser = struct {
             // A failed scan for this closer means later ones fail too: a
             // title starts just after its opening delimiter, never inside a
             // run of backslashes, so escapes read the same from any start.
-            const memo_slot = &memo.no_title_end[switch (closing) {
-                '"' => 0,
-                '\'' => 1,
-                else => 2,
-            }];
+            const memo_slot = &memo.no_title_end[
+                switch (closing) {
+                    '"' => 0,
+                    '\'' => 1,
+                    else => 2,
+                }
+            ];
             if (memo_slot.*) return null;
             const title_start = p + 1;
             var q = title_start;
@@ -1056,7 +1057,6 @@ pub const InlineParser = struct {
         parent.appendChild(node);
     }
 
-
     // Convert line endings to spaces (for code spans)
     // Does NOT collapse multiple spaces - only converts newlines
     fn convertLineEndingsToSpaces(self: *InlineParser, text: []const u8) ![]u8 {
@@ -1096,8 +1096,7 @@ pub const InlineParser = struct {
 
     fn isAsciiPunctuation(ch: u8) bool {
         return switch (ch) {
-            '!', '"', '#', '$', '%', '&', '\'', '(', ')', '*', '+', ',', '-', '.', '/',
-            ':', ';', '<', '=', '>', '?', '@', '[', '\\', ']', '^', '_', '`', '{', '|', '}', '~' => true,
+            '!', '"', '#', '$', '%', '&', '\'', '(', ')', '*', '+', ',', '-', '.', '/', ':', ';', '<', '=', '>', '?', '@', '[', '\\', ']', '^', '_', '`', '{', '|', '}', '~' => true,
             else => false,
         };
     }
@@ -1181,7 +1180,8 @@ pub const InlineParser = struct {
                 if (!isAlphaNumeric(ch) and ch != '!' and ch != '#' and ch != '$' and ch != '%' and
                     ch != '&' and ch != '\'' and ch != '*' and ch != '+' and ch != '/' and ch != '=' and
                     ch != '?' and ch != '^' and ch != '_' and ch != '`' and ch != '{' and ch != '|' and
-                    ch != '}' and ch != '~' and ch != '-') {
+                    ch != '}' and ch != '~' and ch != '-')
+                {
                     return null;
                 }
             }
@@ -1245,7 +1245,7 @@ pub const InlineParser = struct {
 
         // CDATA: <![CDATA[
         if (ch == '!' and i + 7 < text.len) {
-            const cdata = text[i..i + 8];
+            const cdata = text[i .. i + 8];
             if (std.mem.eql(u8, cdata, "![CDATA[")) {
                 i += 8;
                 // Find closing ]]>

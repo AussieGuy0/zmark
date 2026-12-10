@@ -78,6 +78,17 @@ suitable for untrusted input. To render everything as written:
 var renderer = try zmark.html.HtmlRenderer.initWithOptions(allocator, .{ .unsafe = true });
 ```
 
+#### Heading ids
+
+Off by default. When enabled, each heading gets an `id` made from its text, as
+GitHub does, so it can be linked to: `## Hello, World!` becomes
+`<h2 id="hello-world">`. Letters are lowercased, spaces become `-`, and
+punctuation is dropped. A repeated id gets `-1`, `-2`, ... appended.
+
+```zig
+var renderer = try zmark.html.HtmlRenderer.initWithOptions(allocator, .{ .heading_ids = true });
+```
+
 #### CommonMark output
 
 `CommonMarkRenderer` writes the document back out as CommonMark, in a
@@ -102,6 +113,9 @@ defer allocator.free(markdown);
 
 # Smart punctuation
 ./zig-out/bin/zmark --smart < input.md > output.html
+
+# Ids on headings, for linking to them
+./zig-out/bin/zmark --heading-ids < input.md > output.html
 
 # Normalized CommonMark instead of HTML
 ./zig-out/bin/zmark -t commonmark < input.md > output.md
